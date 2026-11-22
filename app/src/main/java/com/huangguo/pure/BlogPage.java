@@ -89,6 +89,7 @@ public class BlogPage extends FrameLayout implements PullRefresh.Refreshable {
         rv.setLayoutManager(lm);
         rv.setAdapter(adapter);
         rv.setHasFixedSize(true);
+        rv.setItemViewCacheSize(6);
         rv.setClipToPadding(false);
         rv.setPadding(0, Ui.dp(c, 2), 0, Ui.dp(c, 24));
         rv.setOverScrollMode(OVER_SCROLL_NEVER);

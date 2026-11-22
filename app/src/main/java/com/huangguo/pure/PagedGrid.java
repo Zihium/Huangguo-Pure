@@ -29,6 +29,19 @@ public class PagedGrid extends FrameLayout {
     private boolean busy = false;
     private boolean firstLoaded = false;
 
+    /** 同 span 的页面共用回收池：进分类/排行/话题页不用重建 item view */
+    private static final java.util.Map<Integer, RecyclerView.RecycledViewPool> POOLS =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    static RecyclerView.RecycledViewPool pool(int span) {
+        RecyclerView.RecycledViewPool p = POOLS.get(span);
+        if (p != null) return p;
+        RecyclerView.RecycledViewPool fresh = new RecyclerView.RecycledViewPool();
+        fresh.setMaxRecycledViews(0, 8);
+        RecyclerView.RecycledViewPool old = POOLS.putIfAbsent(span, fresh);
+        return old != null ? old : fresh;
+    }
+
     public PagedGrid(Context c, int span, FeedAdapter.OnOpen open) {
         super(c);
         adapter = new FeedAdapter(span, open);
@@ -45,7 +58,9 @@ public class PagedGrid extends FrameLayout {
         // 自身尺寸由父布局定死，内容增删不会改变它 → 省掉每帧的 requestLayout 探测
         rv.setHasFixedSize(true);
         // 多留几屏离屏卡：滚动时少一次 bind 就少一次图片 tag 校验与文字重排
-        rv.setItemViewCacheSize(6);
+        rv.setItemViewCacheSize(8);
+        // 同 span 的所有分页网格共用一个回收池：进入二级页时不用重新建 View
+        rv.setRecycledViewPool(pool(span));
         rv.setClipToPadding(false);
         rv.setPadding(Ui.dp(c, 9), Ui.dp(c, 4), Ui.dp(c, 9), Ui.dp(c, 96));
         rv.setOverScrollMode(OVER_SCROLL_NEVER);

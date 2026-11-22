@@ -50,6 +50,7 @@ public class TopicPage extends FrameLayout {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         rv = new RecyclerView(c);
+        rv.setItemViewCacheSize(6);
         rv.setLayoutManager(new GridLayoutManager(c, 2));
         rv.setAdapter(adapter);
         rv.setClipToPadding(false);

@@ -163,7 +163,15 @@ public class FeedAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.setMargins(Ui.dp(c, 5), Ui.dp(c, 5), Ui.dp(c, 5), Ui.dp(c, 5));
         card.setLayoutParams(lp);
-        return new VideoHolder(card);
+        final VideoHolder vh = new VideoHolder(card);
+        // 监听器只建一次，复用 holder 时不再每次 bind 新建 lambda
+        card.setOnClickListener(v -> {
+            int pos = vh.getBindingAdapterPosition();
+            if (pos == RecyclerView.NO_POSITION || pos < 0 || pos >= rows.size()) return;
+            Row r = rows.get(pos);
+            if (r != null && r.video != null) open.onOpen(r.video);
+        });
+        return vh;
     }
 
     @Override
@@ -184,9 +192,7 @@ public class FeedAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
         } else if (holder instanceof BannerHolder) {
             ((BannerHolder) holder).bind(row.banners, open);
         } else if (holder instanceof VideoHolder) {
-            VideoHolder h = (VideoHolder) holder;
-            h.card.bind(row.video);
-            h.card.setOnClickListener(v -> open.onOpen(row.video));
+            ((VideoHolder) holder).card.bind(row.video);
         }
     }
 

@@ -17,6 +17,8 @@
 
 # 全部类塞进同一个包：类名字符串在 dex 里只存一次，省几十 KB
 -repackageclasses 'o'
+# R8 可以放宽访问修饰符，内联与单例拆除更彻底（本工程无反射入口，安全）
+-allowaccessmodification
 
 # FileProvider 由 manifest 声明、系统按类名实例化
 -keep class androidx.core.content.FileProvider { *; }
@@ -28,4 +30,14 @@
     public static *** i(...);
     public static *** w(...);
     public static *** e(...);
+}
+
+# 同上：release 里 System.out / printStackTrace 一律删掉
+-assumenosideeffects class java.io.PrintStream {
+    public void println(...);
+    public void print(...);
+}
+
+-assumenosideeffects class java.lang.Throwable {
+    public void printStackTrace(...);
 }

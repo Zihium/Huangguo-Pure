@@ -1,26 +1,33 @@
 package com.huangguo.pure;
 
+import android.app.Activity;
+import android.app.PictureInPictureParams;
+import android.content.ActivityNotFoundException;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
-import android.graphics.Bitmap;
-import android.animation.ValueAnimator;
 import android.content.pm.ActivityInfo;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.text.TextUtils;
+import android.util.Rational;
 import android.view.GestureDetector;
-import android.view.HapticFeedbackConstants;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
-import android.view.VelocityTracker;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.GridLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -29,30 +36,41 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import androidx.annotation.NonNull;
-import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
-import androidx.media3.common.util.UnstableApi;
-import androidx.media3.exoplayer.ExoPlayer;
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
-import androidx.media3.datasource.DataSource;
+import androidx.media3.common.VideoSize;
 import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.datasource.cache.CacheDataSource;
 import androidx.media3.datasource.cache.SimpleCache;
 import androidx.media3.database.StandaloneDatabaseProvider;
-import android.view.TextureView;
+import androidx.media3.exoplayer.DefaultLoadControl;
+import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
+
+import org.json.JSONObject;
 
 import java.util.ArrayList;
 import java.util.List;
 
-/** 播放器：ExoPlayer(HLS) + Liquid Glass 控制层 + 长按 2 倍速 */
-@UnstableApi
-public class PlayerActivity extends AppCompatActivity {
+/**
+ * 播放页，按红果播放器复刻。
+ *
+ * 竖屏不是沉浸式：状态栏可见，顶部一条工具行（‹ 第 N 集 · 1.0x · ⋮），
+ * 视频按宽铺在页面上部，下面是黑色信息区 —— 左侧「弹 / 从第 1 集开始看 / 剧名 / 作者声明」，
+ * 右侧竖排「收藏 / 评论 / 点赞 / 分享」，底部细进度条 + 选集胶囊 + 小窗。
+ *
+ * 横屏是沉浸式：顶栏带剧名、分享与更多；中间播放键、左右亮度与音量/锁；
+ * 左下「观看完整 AI 剧」；底部时间行 + 进度条 + 一排「点赞 / 评论 / 收藏 / 弹 / 弹幕输入框 / 倍速 / 选集」。
+ *
+ * 更多弹窗：竖屏从下往上（顶部露出画面，可下滑滚动），横屏从右往左（顶部 ✕ + 标题）。
+ * 播放器本体固定深色，弹窗与滑出面板跟随深浅色。
+ */
+public class PlayerActivity extends Activity {
 
     private static final String E_ID = "id";
     private static final String E_TITLE = "title";
@@ -74,7 +92,7 @@ public class PlayerActivity extends AppCompatActivity {
         c.startActivity(i);
     }
 
-    /** 直接播一个 m3u8 直链（博客视频用，复用整套手势与 Liquid Glass 控制层） */
+    /** 正文类视频（博客内嵌播放器）：没有剧集表，只有一条直链 */
     public static void openStream(Context c, String url, String title, String cover) {
         Intent i = new Intent(c, PlayerActivity.class);
         i.putExtra(E_STREAM, url);
@@ -83,68 +101,143 @@ public class PlayerActivity extends AppCompatActivity {
         c.startActivity(i);
     }
 
-    /** 直链模式：博客正文里的视频走这里，不查选集、不记录短剧历史 */
+    // ---------------------------------------------------------------- 播放状态
+
     private String streamUrl = "";
     private String streamCover = "";
-    /** 当前正在播的 m3u8 直链（下载用） */
     private String currentUrl = "";
     private boolean downloading = false;
-    /** 当前这条是本地缓存文件还是在线流：本地播挂了要能回落到在线 */
     private boolean playingLocal = false;
 
     private ExoPlayer player;
-    /**
-     * 边播边缓存：SimpleCache 落磁盘，双击快进 / 回退命中缓存不再等网络。
-     * 下一集预载也复用同一个 cacheFactory——预载的数据写进同一份缓存，
-     * 真正切过去时直接读本地。
-     */
     private static SimpleCache sMediaCache;
     private SimpleCache mediaCache;
     private CacheDataSource.Factory cacheFactory;
-    /** 下一集静默预载用的临时播放器：只 prepare 不播，把前几分钟写进缓存 */
+
     private ExoPlayer nextLoader;
-    /** 已经预载过（或正在预载）的下一集 URL，避免重复建实例 */
     private String nextPreppedUrl = "";
-    /** 上一集的 URL：切到下一集后删它的缓存，控制磁盘占用 */
-    private String lastEpUrl = "";
-    private TextureView videoView;
-    /** 视频宽高比（w/h），0 = 未知（铺满） */
+
+    private android.view.TextureView videoView;
+    private FrameLayout videoHost;
     private float videoAspect = 0f;
-    /** 顶/底栏液态玻璃：采样视频帧做真实折射 */
-    private LiquidGlassDrawable topGlass, bottomGlass;
-    private Bitmap pendingTop, pendingBottom;
+
     private long videoId;
     private String dramaTitle = "";
+    private boolean dramaFinished;
     private int ep = 1;
     private long startMs = 0;
     private String cover = "";
     private int epCount = 0;
 
-    private FrameLayout overlay;
-    private LinearLayout topPanel;
-    private LinearLayout bottomPanel;
-    /** 进度条整行 / 工具按钮整行：横竖屏要分别调尺寸，提成字段 */
-    private LinearLayout seekRow;
-    private LinearLayout toolRow;
-    private LinearLayout epSheet;
+    private final List<Models.Episode> episodes = new ArrayList<>();
+
+    // ---------------------------------------------------------------- 界面字段
+
+    private FrameLayout root;
+    private FrameLayout page;          // 竖屏整页（视频铺满，界面叠在上面）
+    private FrameLayout stage;         // 除顶栏外的所有内容：上下滑切集时整体移动
+    private FrameLayout lockBtn;       // 横屏右侧中间的锁定按钮
+    private ImageView lockIcon;
+    private boolean locked = false;
+    private FrameLayout cardNext;      // 上滑时从下方进入的下一集（画面 + UI）
+    private FrameLayout cardPrev;      // 下滑时从上方进入的上一集（画面 + UI）
+    private ImageView frameNext;
+    private ImageView framePrev;
+    private boolean awaitingFrame = false;
+    private int cardNextEp = 0;
+    private int cardPrevEp = 0;
+    private final java.util.HashMap<Integer, android.graphics.Bitmap> frameCache =
+            new java.util.HashMap<>();
+    private LinearLayout topBar;
+    private LinearLayout sideCol;
+    private LinearLayout infoCol;
+    private LinearLayout bottomBar;
     private FrameLayout centerWrap;
     private ImageView centerBtn;
+    private LinearLayout fullRow;       // 「全屏观看」行：只有横屏视频才显示
+    private TextView hotLine;           // 热评 / 简介轮播行
+
+    /** 轮播：true 显示热评，false 显示简介 */
+    private boolean rotHot = true;
+    private String hotCommentText = "";
+    private String synopsisText = "";
+
+    private int insetTop = 0;
+    private int insetTopStable = 0;   // 横屏隐藏状态栏后 inset 会变 0，用这个锁住布局高度
+    private int insetBottom = 0;
+    private int insetLeft = 0;
+    private int insetRight = 0;
+
     private SeekBar seek;
     private TextView timeNow;
     private TextView timeTotal;
     private TextView epLabel;
-    private TextView speedBtn;
-    private TextView boostTip;
-    private FrameLayout orientBtn;
-    private android.widget.ImageView orientIcon;
-    private GridLayout epGrid;
+    private TextView titleLine;
+    private TextView epPill;
+    private TextView speedTop;
     private TextView statusTip;
+    private TextView boostTip;
+
+    private ImageView favIcon;
+    private TextView favText;
+    private ImageView likeIcon;
+    private TextView likeText;
+    private TextView commentText;
+
+    private LinearLayout speedPop;
+    private FrameLayout moreLayer;
+    private ScrollView moreHolder;      // 更多弹窗的卡片容器（跟随方向决定尺寸）
+    private LinearLayout moreCard;      // 卡片内容
+    private FrameLayout panelLayer;
+    private FrameLayout panelCard;
+    private GridLayout epGrid;
+    private CommentBox commentBox;
+    private View panelEpBox;
+    private View panelCommentBox;
+    private View panelDetailBox;
+    private LinearLayout detailBody;
+    private static final int P_NONE = 0, P_EP = 1, P_COMMENT = 2, P_DETAIL = 3;
+    private int panelWhich = P_NONE;
+
+    private FrameLayout choiceLayer;
+    private FrameLayout choiceCard;
+    private LinearLayout choiceList;
+    private TextView choiceTitle;
+
+    private FrameLayout downloadLayer;
+    private FrameLayout downloadCard;
+    private LinearLayout downloadGrid;
+    private LinearLayout downloadTabs;
+    private TextView downloadAll;
+    private final java.util.LinkedHashSet<Integer> downloadSelected =
+            new java.util.LinkedHashSet<>();
+    private int downloadRange = 0;
+    private boolean downloadOpen = false;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
-    private final List<Models.Episode> episodes = new ArrayList<>();
     private GestureDetector gesture;
+
+    private float downRawX = 0f;
+    private long lastTapAt = 0L;
+    private int lastTapSide = 0;
+    /**
+     * 单击动作延迟到双击判定窗口之后再执行：
+     * 双击时直接取消，不会出现「先隐藏 UI 再弹回来」的抖动。
+     */
+    private final Runnable singleTapTask = new Runnable() {
+        @Override
+        public void run() {
+            toggleControls();
+        }
+    };
+    private boolean swipeBlocked = false;   // 本次触摸禁止切集（倍速手势中）
+    private long lockGuardUntil = 0L;       // 解/上锁瞬间吞掉穿透的单击
+    private boolean downInCenter = false;
+
     private boolean controlsVisible = true;
-    private boolean sheetOpen = false;
+    private boolean panelOpen = false;
+    private boolean moreOpen = false;
+    private boolean cleanMode = false;
     private boolean dragging = false;
     private boolean boosting = false;
     private boolean boostLocked = false;
@@ -152,23 +245,36 @@ public class PlayerActivity extends AppCompatActivity {
     private long downTime = 0L;
     private boolean fingerMoved = false;
     private float speed = 1f;
-    /** 本次长按生效的临时倍速：基础 1x → 2x，基础 2x → 1x */
     private float boostSpeed = 2f;
-    private ValueAnimator speedAnim;
-    /** 长按 360ms 起播 2x，比系统 500ms 更快 */
+    private android.animation.ValueAnimator speedAnim;
+
     private static final int LONG_PRESS_MS = 360;
-    /** 上滑锁定 / 下滑恢复的位移阈值 */
     private static final int LOCK_DP = 40;
     private int durationMs = 0;
     private int tick = 0;
     private boolean restoredPosition = false;
 
-    /** 手势模式：0 无 / 1 拖进度 */
     private int gestureMode = 0;
-    private static final int G_NONE = 0, G_SEEK = 1;
+    private static final int G_NONE = 0, G_SEEK = 1, G_SWIPE = 2;
     private float downX = 0f;
     private long startPos = 0L;
-    private int hintHideSeq = 0;
+
+    /** 画幅：0 自适应 / 1 铺满 / 2 16:9 / 3 4:3 */
+    private int displayMode = 0;
+    private static final String[] DISPLAY_MODES = {"自适应", "铺满全屏", "16:9", "4:3"};
+
+    private static final float[] SPEEDS = {0.75f, 1f, 1.25f, 1.5f, 2f, 3f};
+
+    /** 定时关闭：到点的时间戳（0 = 未开启） */
+    private long sleepAt = 0L;
+    private static final int[] SLEEP_MINUTES = {0, 15, 30, 60, 90};
+    private int sleepPick = 0;
+
+    private boolean favorite;
+    private boolean liked;
+    private int commentTotal = 0;
+
+    // ================================================================ 生命周期
 
     @Override
     protected void onCreate(Bundle b) {
@@ -184,22 +290,14 @@ public class PlayerActivity extends AppCompatActivity {
         if (dramaTitle == null) dramaTitle = "";
 
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
-        WindowInsetsControllerCompat ctl =
-                WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
-        ctl.hide(WindowInsetsCompat.Type.systemBars());
-        ctl.setSystemBarsBehavior(WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
 
-        FrameLayout root = new FrameLayout(this);
+        root = new FrameLayout(this);
         root.setBackgroundColor(0xFF000000);
         setContentView(root);
 
-        // 预缓存：最小缓冲 60s、最大 180s —— 起播 1 分钟内不用再等网络，
-        // 双击快进 10s 也基本落在已缓冲区间里
-        androidx.media3.exoplayer.DefaultLoadControl loadControl =
-                new androidx.media3.exoplayer.DefaultLoadControl.Builder()
-                        .setBufferDurationsMs(60000, 180000, 1500, 3000)
-                        .build();
+        DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
+                .setBufferDurationsMs(60000, 180000, 1500, 3000)
+                .build();
         mediaCache = buildMediaCache();
         cacheFactory = new CacheDataSource.Factory()
                 .setCache(mediaCache)
@@ -213,32 +311,36 @@ public class PlayerActivity extends AppCompatActivity {
                 .setMediaSourceFactory(new DefaultMediaSourceFactory(cacheFactory))
                 .build();
         player.setHandleAudioBecomingNoisy(true);
-        videoView = new TextureView(this);   // TextureView 不支持 background，黑底由 root 提供
-        root.addView(videoView, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        videoView = new android.view.TextureView(this);
         player.setVideoTextureView(videoView);
-        // 容器尺寸变化（旋转/分屏）时按当前比例重排
         videoView.addOnLayoutChangeListener((v, l, t, r, bt, ol, ot, or2, obt) -> {
             if (r - l != or2 - ol || bt - t != obt - ot) applyVideoAspect();
         });
 
-        buildOverlay(root);
+        buildUi();
         installGestures();
 
         player.addListener(new Player.Listener() {
             @Override
+            public void onRenderedFirstFrame() {
+                revealAfterFirstFrame();
+            }
+
+            @Override
             public void onPlaybackStateChanged(int state) {
                 if (state == Player.STATE_READY) {
+                    preloadNext();
                     durationMs = (int) Math.max(0, player.getDuration());
-                    timeTotal.setText(Ui.hhmmss(durationMs));
+                    if (timeTotal != null) timeTotal.setText(Ui.hhmmss(durationMs));
                     statusTip.setVisibility(View.GONE);
                     if (!restoredPosition && startMs > 0) {
                         player.seekTo(startMs);
                         restoredPosition = true;
                     }
                 } else if (state == Player.STATE_BUFFERING) {
-                    statusTip.setVisibility(View.VISIBLE);
-                    statusTip.setText("缓冲中…");
+                    // 切换/缓冲不再弹提示，靠滑动卡片和已有画面撑住，避免闪字
+                    statusTip.setVisibility(View.GONE);
                 } else if (state == Player.STATE_ENDED) {
                     saveHistory();
                     playNext();
@@ -247,12 +349,13 @@ public class PlayerActivity extends AppCompatActivity {
             }
 
             @Override
-            public void onVideoSizeChanged(androidx.media3.common.VideoSize vs) {
+            public void onVideoSizeChanged(@NonNull VideoSize vs) {
                 if (vs.width > 0 && vs.height > 0) {
-                    // 竖屏视频（如手机拍摄）用旋转后比例；9/16 报的是 w=16 h=9 需翻转
                     float w = vs.width, h = vs.height;
                     if (vs.unappliedRotationDegrees == 90 || vs.unappliedRotationDegrees == 270) {
-                        float t = w; w = h; h = t;
+                        float t = w;
+                        w = h;
+                        h = t;
                     }
                     videoAspect = w / h;
                 } else {
@@ -269,8 +372,6 @@ public class PlayerActivity extends AppCompatActivity {
 
             @Override
             public void onPlayerError(@NonNull PlaybackException error) {
-                // 本地缓存文件播不动（被外部删了 / 拷贝没写完 / 时长 0）：
-                // 清记录 + 立刻回落在在线播放，别把用户卡在黑屏上
                 if (playingLocal) {
                     playingLocal = false;
                     Store.get(PlayerActivity.this).clearLocalFile(videoId, ep);
@@ -290,1015 +391,446 @@ public class PlayerActivity extends AppCompatActivity {
             loadEpisodes();
         } else {
             cover = streamCover;
-            epLabel.setText("视频");
+            synopsisText = "";
+            refreshHotLine();
         }
+        syncFavorite(false);
+        syncLike();
         prepare();
         startTicker();
-        ui.postDelayed(frameSampler, 400L);
+        ui.removeCallbacks(rotTask);
+        ui.postDelayed(rotTask, 60_000L);
     }
 
-    // ------------------------------------------------------------------ 视图
+    // ================================================================ 界面
 
-    /** 状态栏高度：优先取系统资源，取不到用 24dp 兜底 */
-    private int statusBarHeight() {
-        int id = getResources().getIdentifier("status_bar_height", "dimen", "android");
-        if (id > 0) {
-            int h = getResources().getDimensionPixelSize(id);
-            if (h > 0) return h;
-        }
-        return Ui.dp(this, 24);
-    }
-
-    private void buildOverlay(FrameLayout root) {
-        overlay = new FrameLayout(this);
-        root.addView(overlay, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
-        statusTip = Ui.text(this, "加载中…", 13f, Ui.C_TEXT);
-        statusTip.setGravity(Gravity.CENTER);
-        statusTip.setBackgroundColor(Ui.darkGlass ? 0x33000000 : 0x22FFFFFF);
-        overlay.addView(statusTip, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
-        topPanel = Ui.row(this);
-        topGlass = new LiquidGlassDrawable(Ui.dp(this, 22),
-                Ui.darkGlass ? 0x66121522 : 0x66FFFFFF, Ui.dp(this, 8), 0f);
-        topPanel.setBackground(topGlass);
-        topPanel.setPadding(Ui.dp(this, 8), Ui.dp(this, 6), Ui.dp(this, 14), Ui.dp(this, 6));
-        FrameLayout.LayoutParams tp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 52));
-        tp.gravity = Gravity.TOP;
-        tp.leftMargin = Ui.dp(this, 12);
-        tp.rightMargin = Ui.dp(this, 12);
-        // 沉浸式下状态栏平时是隐藏的，但从边缘划出时（BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE）
-        // 会盖在返回键上，所以安全区要按状态栏高度让出来
-        tp.topMargin = Ui.dp(this, 12) + statusBarHeight();
-        overlay.addView(topPanel, tp);
-        // 单击顶栏（返回键以外区域）进剧集详情
-        topPanel.setOnClickListener(v -> {
-            if (streamUrl.isEmpty() && videoId > 0) {
-                saveHistory();
-                DetailActivity.open(this, videoId, ep);
-                finish();
-            }
-        });
-
-        FrameLayout backWrap = new FrameLayout(this);
-        backWrap.setClickable(true);
-        ImageView back = new ImageView(this);
-        back.setImageResource(R.drawable.ic_back);
-        backWrap.addView(back, new FrameLayout.LayoutParams(
-                Ui.dp(this, 20), Ui.dp(this, 20), Gravity.CENTER));
-        backWrap.setOnClickListener(v -> finish());
-        topPanel.addView(backWrap, Ui.lp(Ui.dp(this, 36), Ui.dp(this, 36)));
-
-        LinearLayout titleBox = Ui.col(this);
-        LinearLayout.LayoutParams tlp = Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
-        tlp.weight = 1f;
-        tlp.leftMargin = Ui.dp(this, 8);
-        topPanel.addView(titleBox, tlp);
-
-        TextView titleView = Ui.bold(this, dramaTitle, 13f, Ui.C_TEXT);
-        titleView.setSingleLine(true);
-        titleView.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        titleBox.addView(titleView);
-
-        epLabel = Ui.text(this, "第 " + ep + " 集", 10.5f, Ui.C_AMBER);
-        titleBox.addView(epLabel);
-
-        // 中央播放键：整块容器参与隐藏，避免残留圆形底板
-        centerWrap = new FrameLayout(this);
-        centerWrap.setBackground(Ui.liquidPanel(this, Ui.dp(this, 34)));
-        centerWrap.setClickable(true);
-        centerBtn = new ImageView(this);
-        centerBtn.setImageResource(R.drawable.ic_play);
-        // 浅色模式中心玻璃是白色，白色图标看不清 → 用主题文字色
-        centerBtn.setColorFilter(Ui.titleText());
-        centerWrap.addView(centerBtn, new FrameLayout.LayoutParams(
-                Ui.dp(this, 28), Ui.dp(this, 28), Gravity.CENTER));
-        centerWrap.setOnClickListener(v -> togglePlay());
-        FrameLayout.LayoutParams cp = new FrameLayout.LayoutParams(
-                Ui.dp(this, 64), Ui.dp(this, 64), Gravity.CENTER);
-        overlay.addView(centerWrap, cp);
-
-        boostTip = Ui.text(this, "", 11.5f, Ui.C_TEXT);
-        boostTip.setGravity(Gravity.CENTER);
-        boostTip.setPadding(Ui.dp(this, 14), Ui.dp(this, 7), Ui.dp(this, 14), Ui.dp(this, 7));
-        boostTip.setBackground(Ui.liquidPanel(this, Ui.dp(this, 16)));
-        boostTip.setVisibility(View.GONE);
-        FrameLayout.LayoutParams btp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        btp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-        btp.topMargin = Ui.dp(this, 78);
-        overlay.addView(boostTip, btp);
-
-        bottomPanel = Ui.col(this);
-        bottomGlass = new LiquidGlassDrawable(Ui.dp(this, 22),
-                Ui.darkGlass ? 0x66121522 : 0x66FFFFFF, Ui.dp(this, 8), 0f);
-        bottomPanel.setBackground(bottomGlass);
-        bottomPanel.setPadding(Ui.dp(this, 14), Ui.dp(this, 8), Ui.dp(this, 14), Ui.dp(this, 10));
-        FrameLayout.LayoutParams bp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        bp.gravity = Gravity.BOTTOM;
-        bp.leftMargin = Ui.dp(this, 12);
-        bp.rightMargin = Ui.dp(this, 12);
-        bp.bottomMargin = Ui.dp(this, 16);
-        overlay.addView(bottomPanel, bp);
-
-        applyOverlayWidth();
-
-        seekRow = Ui.row(this);
-        bottomPanel.addView(seekRow, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 30)));
-
-        timeNow = Ui.text(this, "00:00", 10.5f, Ui.subText());
-        seekRow.addView(timeNow);
-
-        seek = new SeekBar(this);
-        seek.setMax(1000);
-        seek.setProgressTintList(ColorStateList.valueOf(Ui.C_AMBER));
-        seek.setThumbTintList(ColorStateList.valueOf(Ui.darkGlass ? 0xFFFFD37A : 0xFFB8860B));
-        seek.setProgressBackgroundTintList(ColorStateList.valueOf(Ui.darkGlass ? 0x33FFFFFF : 0x33223344));
-        LinearLayout.LayoutParams sp = Ui.lp(0, Ui.dp(this, 26));
-        sp.weight = 1f;
-        sp.leftMargin = Ui.dp(this, 8);
-        sp.rightMargin = Ui.dp(this, 8);
-        seekRow.addView(seek, sp);
-
-        timeTotal = Ui.text(this, "00:00", 10.5f, Ui.subText());
-        seekRow.addView(timeTotal);
-
-        toolRow = Ui.row(this);
-        LinearLayout.LayoutParams trp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        trp.topMargin = Ui.dp(this, 2);
-        bottomPanel.addView(toolRow, trp);
-
-        speedBtn = toolChip("1.0x");
-        speedBtn.setOnClickListener(v -> toggleSpeedMenu());
-        toolRow.addView(speedBtn, chipLp(0));
-
-        TextView epBtn = toolChip("选集");
-        epBtn.setOnClickListener(v -> toggleSheet());
-        toolRow.addView(epBtn, chipLp(8));
-
-        // 上一集 / 下一集：图标按钮（替代文字胶囊，给右侧全屏键留出空间）
-        buildEpisodeStepButton(toolRow, true);
-        buildEpisodeStepButton(toolRow, false);
-
-        // 喜欢按钮：按集喜欢，写进账号（POST /api/videos/{id}/like?ep=N）
-        buildLikeButton(toolRow);
-
-        // 评论按钮：跳详情页对应集数的评论区
-        buildCommentEntry(toolRow);
-
-        // 画面设置按钮：全屏键左边（替换原点赞按钮）
-        buildDisplayButton(toolRow);
-
-        // 全屏按钮和其它 chip 一样只吃 8dp 左间距：
-        // 原来这里塞了个 weight=1 的 filler 把它顶到最右，那一格间距和其它按钮对不齐，很突兀
-        buildOrientButton(toolRow);
-
-        // 相邻 chip 之间插弹性 spacer：横屏时可见，把整排按钮均匀铺满屏宽；
-        // 竖屏 GONE，保持紧凑左对齐
-        toolSpacers.clear();
-        int m = toolRow.getChildCount();
-        for (int i = 0; i < m - 1; i++) {
-            View gap = new View(this);
-            gap.setVisibility(View.GONE);
-            LinearLayout.LayoutParams gp = Ui.lp(0, 1);
-            gp.weight = 1f;
-            toolRow.addView(gap, 2 * i + 1, gp);
-            toolSpacers.add(gap);
-        }
-
-        seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            @Override
-            public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
-                if (!fromUser || durationMs <= 0) return;
-                timeNow.setText(Ui.hhmmss((long) durationMs * progress / 1000));
-            }
-
-            @Override
-            public void onStartTrackingTouch(SeekBar bar) {
-                dragging = true;
-            }
-
-            @Override
-            public void onStopTrackingTouch(SeekBar bar) {
-                dragging = false;
-                if (durationMs > 0) player.seekTo((long) durationMs * bar.getProgress() / 1000);
-            }
-        });
-
-        buildSheet();
-        buildSpeedMenu();
-        // spacer 建完再算一次：直接进横屏（如自动横屏）时也要铺满
-        applyOverlayWidth();
-    }
-
-    // ------------------------------------------------------------------ 倍速菜单
-
-    private static final float[] SPEEDS = {0.5f, 0.75f, 1f, 1.5f, 2f, 3f};
-
-    private LinearLayout speedMenu;
-    private final java.util.List<TextView> speedChips = new java.util.ArrayList<>();
-    private boolean speedMenuOpen = false;
-
-    private void buildSpeedMenu() {
-        speedMenu = Ui.col(this);
-        speedMenu.setBackground(Ui.liquidPanel(this, Ui.dp(this, 18)));
-        speedMenu.setPadding(Ui.dp(this, 12), Ui.dp(this, 10), Ui.dp(this, 12), Ui.dp(this, 12));
-
-        TextView title = Ui.text(this, "播放倍速", 10.5f, Ui.C_DIM);
-        speedMenu.addView(title);
-
-        LinearLayout row = Ui.row(this);
-        LinearLayout.LayoutParams rlp = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        rlp.topMargin = Ui.dp(this, 8);
-        speedMenu.addView(row, rlp);
-
-        for (final float s : SPEEDS) {
-            TextView chip = Ui.text(this, fmtSpeed(s), 12f, Ui.C_TEXT);
-            chip.setGravity(Gravity.CENTER);
-            chip.setPadding(Ui.dp(this, 12), Ui.dp(this, 8), Ui.dp(this, 12), Ui.dp(this, 8));
-            chip.setBackground(Ui.stroke(Ui.chipFill(), Ui.chipStroke(), Ui.dp(this, 14), 1));
-            chip.setClickable(true);
-            chip.setOnClickListener(v -> {
-                setSpeed(s);
-                closeSpeedMenu();
-            });
-            LinearLayout.LayoutParams lp = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
-            lp.rightMargin = Ui.dp(this, 6);
-            row.addView(chip, lp);
-            speedChips.add(chip);
-        }
-
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.gravity = Gravity.BOTTOM | Gravity.START;
-        lp.leftMargin = Ui.dp(this, 12);
-        lp.bottomMargin = Ui.dp(this, 116);
-        overlay.addView(speedMenu, lp);
-        speedMenu.setVisibility(View.GONE);
-        speedMenu.setAlpha(0f);
-        paintSpeedChips();
-    }
-
-    private void paintSpeedChips() {
-        for (int i = 0; i < speedChips.size(); i++) {
-            boolean active = Math.abs(SPEEDS[i] - speed) < 0.001f;
-            TextView chip = speedChips.get(i);
-            chip.setTextColor(active ? Ui.onAmber() : Ui.C_TEXT);
-            chip.setBackground(active
-                    ? Ui.round(Ui.C_AMBER, Ui.dp(this, 14))
-                    : Ui.stroke(Ui.chipFill(), Ui.chipStroke(), Ui.dp(this, 14), 1));
-        }
-    }
-
-    private void toggleSpeedMenu() {
-        if (speedMenuOpen) closeSpeedMenu();
-        else openSpeedMenu();
-    }
-
-    private void openSpeedMenu() {
-        if (speedMenu == null) return;
-        speedMenuOpen = true;
-        ui.removeCallbacks(hideTask);
-        speedMenu.setVisibility(View.VISIBLE);
-        speedMenu.setAlpha(0f);
-        speedMenu.setTranslationY(Ui.dp(this, 10));
-        speedMenu.animate().alpha(1f).translationY(0f).setDuration(160).start();
-    }
-
-    private void closeSpeedMenu() {
-        if (speedMenu == null || !speedMenuOpen) return;
-        speedMenuOpen = false;
-        speedMenu.animate().alpha(0f).translationY(Ui.dp(this, 10)).setDuration(140)
-                .withEndAction(() -> speedMenu.setVisibility(View.GONE)).start();
-        scheduleHide();
-    }
-
-    /** 手动设置倍速：优先级高于长按增强与锁定态 */
-    private void setSpeed(float s) {
-        speed = s;
-        boosting = false;
-        boostLocked = false;
-        animateSpeed(s, 130);
-        speedBtn.setText(fmtSpeed(s));
-        paintSpeedChips();
-        flashTip("倍速 " + fmtSpeed(s), 900);
+    private boolean isLandscape() {
+        return getResources().getConfiguration().orientation
+                == Configuration.ORIENTATION_LANDSCAPE;
     }
 
     /**
-     * 长按目标：基础倍速是 1x（或其它）就推到 2x，基础倍速已经是 2x 就降回 1x。
-     * 这样「长按」始终是「切到另一个档」，不会出现按下去没反应的情况。
+     * 竖屏：状态栏可见，内容靠 insets 自己让位（targetSdk 35+ 强制 edge-to-edge，
+     * decorFitsSystemWindows(true) 已经不起作用，这里统一改成手动加 padding）。
+     * 横屏：沉浸，隐藏系统栏。
      */
-    private float boostTarget() {
-        return Math.abs(speed - 2f) < 0.01f ? 1f : 2f;
+    private void applyWindowMode() {
+        boolean land = isLandscape();
+        WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+        WindowInsetsControllerCompat ctl =
+                WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+        if (land) {
+            // 横屏保留状态栏（网络/时间/电量），只把导航栏藏起来
+            ctl.show(WindowInsetsCompat.Type.statusBars());
+            ctl.hide(WindowInsetsCompat.Type.navigationBars());
+            ctl.setSystemBarsBehavior(
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        } else {
+            ctl.show(WindowInsetsCompat.Type.systemBars());
+            ctl.setSystemBarsBehavior(WindowInsetsControllerCompat.BEHAVIOR_DEFAULT);
+        }
+        // 播放器永远是黑底，系统栏图标固定白色，深浅色主题都不跟着变。
+        ctl.setAppearanceLightStatusBars(false);
+        ctl.setAppearanceLightNavigationBars(false);
     }
 
-    // ------------------------------------------------------------------ 画面设置
-
-    /** 显示模式：0 自适应原比例（letterbox）/ 1 铺满全屏 / 2 强制 16:9 / 3 强制 4:3 */
-    private int displayMode = 0;
-    private static final String[] DISPLAY_MODES = {"自适应", "铺满全屏", "16:9", "4:3"};
-
-    private LinearLayout displayMenu;
-    private final java.util.List<TextView> displayChips = new java.util.ArrayList<>();
-    private boolean displayMenuOpen = false;
-
-    /** 画面设置按钮：弹出显示比例选项菜单 */
-    private void buildDisplayButton(LinearLayout toolRow) {
-        TextView btn = toolChip("画面");
-        btn.setOnClickListener(v -> {
-            if (displayMenuOpen) closeDisplayMenu();
-            else openDisplayMenu();
+    /** 监听系统栏尺寸，竖屏给整页让位，横屏给顶栏/底栏让位 */
+    private void installInsets() {
+        androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(root, (v, wi) -> {
+            androidx.core.graphics.Insets sb = wi.getInsets(
+                    WindowInsetsCompat.Type.systemBars()
+                            | WindowInsetsCompat.Type.displayCutout());
+            insetTop = sb.top;
+            if (sb.top > 0) insetTopStable = sb.top;
+            insetBottom = sb.bottom;
+            insetLeft = sb.left;
+            insetRight = sb.right;
+            applyInsetPadding();
+            return WindowInsetsCompat.CONSUMED;
         });
-        toolRow.addView(btn, chipLp(8));
-        buildDisplayMenu();
+        root.requestApplyInsets();
     }
 
-    private void buildDisplayMenu() {
-        displayMenu = Ui.col(this);
-        displayMenu.setBackground(Ui.liquidPanel(this, Ui.dp(this, 18)));
-        displayMenu.setPadding(Ui.dp(this, 12), Ui.dp(this, 10), Ui.dp(this, 12), Ui.dp(this, 12));
-
-        TextView title = Ui.text(this, "画面比例", 10.5f, Ui.C_DIM);
-        displayMenu.addView(title);
-
-        LinearLayout row = Ui.row(this);
-        LinearLayout.LayoutParams rlp = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        rlp.topMargin = Ui.dp(this, 8);
-        displayMenu.addView(row, rlp);
-
-        for (int i = 0; i < DISPLAY_MODES.length; i++) {
-            final int mode = i;
-            TextView chip = Ui.text(this, DISPLAY_MODES[i], 12f, Ui.C_TEXT);
-            chip.setGravity(Gravity.CENTER);
-            chip.setPadding(Ui.dp(this, 12), Ui.dp(this, 8), Ui.dp(this, 12), Ui.dp(this, 8));
-            chip.setBackground(Ui.stroke(Ui.chipFill(), Ui.chipStroke(), Ui.dp(this, 14), 1));
-            chip.setClickable(true);
-            chip.setOnClickListener(v -> {
-                displayMode = mode;
-                paintDisplayChips();
-                applyVideoAspect();
-                closeDisplayMenu();
-                flashTip("画面：" + DISPLAY_MODES[mode], 800);
-            });
-            LinearLayout.LayoutParams lp = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT);
-            lp.rightMargin = Ui.dp(this, 6);
-            row.addView(chip, lp);
-            displayChips.add(chip);
-        }
-
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.gravity = Gravity.BOTTOM | Gravity.END;
-        lp.rightMargin = Ui.dp(this, 12);
-        lp.bottomMargin = Ui.dp(this, 116);
-        overlay.addView(displayMenu, lp);
-        displayMenu.setVisibility(View.GONE);
-        displayMenu.setAlpha(0f);
-        paintDisplayChips();
-    }
-
-    private void paintDisplayChips() {
-        for (int i = 0; i < displayChips.size(); i++) {
-            boolean active = displayMode == i;
-            TextView chip = displayChips.get(i);
-            chip.setTextColor(active ? Ui.onAmber() : Ui.C_TEXT);
-            chip.setBackground(active
-                    ? Ui.round(Ui.C_AMBER, Ui.dp(this, 14))
-                    : Ui.stroke(Ui.chipFill(), Ui.chipStroke(), Ui.dp(this, 14), 1));
-        }
-    }
-
-    private void openDisplayMenu() {
-        closeSpeedMenu();
-        displayMenuOpen = true;
-        ui.removeCallbacks(hideTask);
-        displayMenu.setVisibility(View.VISIBLE);
-        displayMenu.setAlpha(0f);
-        displayMenu.setTranslationY(Ui.dp(this, 10));
-        displayMenu.animate().alpha(1f).translationY(0f).setDuration(160).start();
-    }
-
-    private void closeDisplayMenu() {
-        if (displayMenu == null || !displayMenuOpen) return;
-        displayMenuOpen = false;
-        displayMenu.animate().alpha(0f).translationY(Ui.dp(this, 10)).setDuration(140)
-                .withEndAction(() -> displayMenu.setVisibility(View.GONE)).start();
-        scheduleHide();
-    }
-
-    // ------------------------------------------------------------------ 评论入口
-
-    private void buildCommentEntry(LinearLayout toolRow) {
-        // 工具条里紧跟「下一集」：跳到详情页对应集数的评论区
-        TextView entry = toolChip("评论");
-        entry.setOnClickListener(v -> {
-            if (videoId > 0) {
-                DetailActivity.open(this, videoId, ep);
-            } else {
-                flashTip("正文视频没有评论区", 1000);
-            }
-        });
-        toolRow.addView(entry, chipLp(8));
-    }
-
-    // ------------------------------------------------------------------ 横屏
-
-    /**
-     * 喜欢按钮（原下载键位置）：按「剧 + 集」喜欢，落云端
-     * POST /api/videos/{id}/like?ep=N&token= → {ep, liked, ep_likes, likes}
-     */
-    private TextView likeBtn;
-    private boolean liked;
-
-    private void buildLikeButton(LinearLayout toolRow) {
-        likeBtn = toolChip("喜欢");
-        liked = videoId > 0 && Store.get(this).isLiked("videolike:" + videoId, ep);
-        syncLikeBtn();
-        likeBtn.setOnClickListener(v -> toggleLike());
-        toolRow.addView(likeBtn, chipLp(8));
-    }
-
-    private void syncLikeBtn() {
-        if (likeBtn == null) return;
-        // 只有两个字，不带任何符号
-        likeBtn.setText(liked ? "已喜欢" : "喜欢");
-        likeBtn.setTextColor(liked ? Ui.C_GOLD : Ui.C_TEXT);
-    }
-
-    private void toggleLike() {
-        if (videoId <= 0 || !streamUrl.isEmpty()) {
-            flashTip("正文视频不参与喜欢", 1200);
-            return;
-        }
-        if (!Auth.loggedIn()) {
-            AuthDialog.show(this, false, () -> {
-            });
-            return;
-        }
-        final boolean target = !liked;
-        // 本地先落，云端失败再回滚
-        Store.get(this).toggleLike("videolike:" + videoId, ep);
-        liked = target;
-        syncLikeBtn();
-        Api.likeVideo(videoId, ep, target, new Api.Cb<org.json.JSONObject>() {
-            @Override
-            public void ok(org.json.JSONObject data) {
-                boolean now = data.optBoolean("liked", target);
-                if (now != liked) {
-                    liked = now;
-                    syncLikeBtn();
+    private void applyInsetPadding() {
+        int barH = isLandscape() ? 48 : 46;
+        // 横屏状态栏会跟着控件一起隐藏/出现，用它第一次给的稳定高度撑住顶栏，避免布局跳动
+        int top = isLandscape() ? Math.max(insetTop, insetTopStable) : insetTop;
+        if (topBar != null) {
+            int left = Ui.dp(this, isLandscape() ? 10 : 8) + insetLeft;
+            int right = Ui.dp(this, isLandscape() ? 10 : 8) + insetRight;
+            topBar.setPadding(left, top, right, 0);
+            if (topBar.getLayoutParams() instanceof FrameLayout.LayoutParams) {
+                FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) topBar.getLayoutParams();
+                int h = Ui.dp(this, barH) + top;
+                if (lp.height != h) {
+                    lp.height = h;
+                    topBar.setLayoutParams(lp);
                 }
-                int total = data.optInt("likes", 0);
-                flashTip(now ? ("已喜欢" + (total > 0 ? " · 全剧 " + total : "")) : "已取消喜欢", 1200);
+            }
+        }
+        if (isLandscape() && boostTip != null
+                && boostTip.getLayoutParams() instanceof FrameLayout.LayoutParams) {
+            FrameLayout.LayoutParams bp =
+                    (FrameLayout.LayoutParams) boostTip.getLayoutParams();
+            int bpTop = top + Ui.dp(this, 12);
+            if (bp.gravity != (Gravity.TOP | Gravity.CENTER_HORIZONTAL)
+                    || bp.topMargin != bpTop) {
+                bp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+                bp.topMargin = bpTop;
+                boostTip.setLayoutParams(bp);
+            }
+        }
+        // 侧滑面板（详情/选集/评论）整体让开状态栏与导航栏
+        if (panelLayer != null) {
+            panelLayer.setPadding(insetLeft, top + Ui.dp(this, 8), insetRight, insetBottom);
+        }
+        if (bottomBar != null) {
+            if (isLandscape()) {
+                bottomBar.setPadding(Ui.dp(this, 16) + insetLeft, Ui.dp(this, 6),
+                        Ui.dp(this, 12) + insetRight, Ui.dp(this, 6) + insetBottom);
+            } else {
+                bottomBar.setPadding(Ui.dp(this, 16) + insetLeft, Ui.dp(this, 8),
+                        Ui.dp(this, 10) + insetRight, Ui.dp(this, 10) + insetBottom);
+            }
+        }
+    }
+
+    private void buildUi() {
+        applyWindowMode();
+        root.removeAllViews();
+        sideCol = null;
+        infoCol = null;
+        bottomBar = null;
+        topBar = null;
+        fullRow = null;
+        hotLine = null;
+        stage = null;
+        choiceLayer = null;
+        choiceCard = null;
+        choiceList = null;
+        downloadLayer = null;
+        downloadCard = null;
+        downloadGrid = null;
+        downloadTabs = null;
+        downloadOpen = false;
+        panelWhich = P_NONE;
+        panelOpen = false;
+        moreLayer = null;
+        moreHolder = null;
+        panelLayer = null;
+        speedPop = null;
+        centerWrap = null;
+        lockBtn = null;
+        lockIcon = null;
+        locked = false;
+
+        if (videoView.getParent() != null) {
+            ((ViewGroup) videoView.getParent()).removeView(videoView);
+        }
+
+        if (isLandscape()) buildLandscape();
+        else buildPortrait();
+
+        buildStatusTip();
+        buildMoreSheet();
+        buildPanel();
+        buildChoiceSheet();
+        buildDownloadSheet();
+        buildSpeedPop();
+
+        installInsets();
+        videoView.post(this::applyVideoAspect);
+        root.post(this::resetCards);
+        root.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or2, ob) -> {
+            if (!isLandscape()) layoutPortraitVideo();
+        });
+        syncCenter();
+    }
+
+    /**
+     * 竖屏画面：自适应（contain），不裁不铺满。
+     * 画面区让出顶栏与底部信息区，横屏视频底边贴住信息区，竖屏视频在这个区域里居中。
+     */
+    private void layoutPortraitVideo() {
+        if (videoView == null || videoHost == null) return;
+        if (!(videoHost.getLayoutParams() instanceof FrameLayout.LayoutParams)) return;
+        int stackH = bottomBar != null ? bottomBar.getHeight() : 0;
+
+        FrameLayout.LayoutParams hlp = (FrameLayout.LayoutParams) videoHost.getLayoutParams();
+        // 铺满全屏：画面铺到整块屏幕（顶栏与信息区叠在画面上）
+        boolean fillMode = displayMode == 1;
+        int top = fillMode ? 0 : insetTop + Ui.dp(this, 46);
+        int bottom = fillMode ? 0 : stackH;
+        if (hlp.topMargin != top || hlp.bottomMargin != bottom) {
+            hlp.topMargin = top;
+            hlp.bottomMargin = bottom;
+            videoHost.setLayoutParams(hlp);
+        }
+
+        int pw = videoHost.getWidth();
+        int ph = videoHost.getHeight();
+        if (pw <= 0 || ph <= 0) return;
+        if (fillMode) {
+            // 铺满全屏 = 等比放大到铺满整屏，超出部分裁掉（不拉伸变形）
+            float a0 = videoAspect > 0.01f ? videoAspect : 9f / 16f;
+            int w0 = pw;
+            int h0 = Math.round(pw / a0);
+            float scale = Math.max(pw / (float) w0, ph / (float) h0);
+            FrameLayout.LayoutParams fill =
+                    (FrameLayout.LayoutParams) videoView.getLayoutParams();
+            if (fill.width != w0 || fill.height != h0 || fill.gravity != Gravity.CENTER) {
+                fill.width = w0;
+                fill.height = h0;
+                fill.gravity = Gravity.CENTER;
+                fill.bottomMargin = 0;
+                videoView.setLayoutParams(fill);
+            }
+            if (Math.abs(videoView.getScaleX() - scale) > 0.001f) {
+                videoView.setScaleX(scale);
+                videoView.setScaleY(scale);
+            }
+            syncFullRow();
+            positionSideCol();
+            return;
+        }
+        if (Math.abs(videoView.getScaleX() - 1f) > 0.001f) {
+            videoView.setScaleX(1f);
+            videoView.setScaleY(1f);
+        }
+        float aspect = displayMode == 2 ? 16f / 9f
+                : displayMode == 3 ? 4f / 3f
+                : (videoAspect > 0.01f ? videoAspect : 9f / 16f);
+        int w;
+        int h;
+        int gravity;
+        if (aspect > 1.02f) {
+            // 横屏画幅：等比完整显示，底边贴住信息区
+            w = Math.min(pw, Math.round(ph * aspect));
+            h = Math.round(w / aspect);
+            gravity = Gravity.CENTER;
+        } else {
+            // 竖屏画幅：铺满宽度，不留左右黑边（超出的高度上下裁掉）
+            w = pw;
+            h = Math.max(Math.round(w / aspect), ph);
+            gravity = Gravity.CENTER;
+        }
+
+        FrameLayout.LayoutParams vlp = (FrameLayout.LayoutParams) videoView.getLayoutParams();
+        if (vlp.width != w || vlp.height != h || vlp.gravity != gravity) {
+            vlp.width = w;
+            vlp.height = h;
+            vlp.gravity = gravity;
+            vlp.bottomMargin = 0;
+            videoView.setLayoutParams(vlp);
+        }
+        syncFullRow();
+        positionSideCol();
+    }
+
+    private void applyVideoAspect() {
+        if (videoView == null || videoView.getParent() == null) return;
+        View host = (View) videoView.getParent();
+        int pw = host.getWidth();
+        int ph = host.getHeight();
+        if (pw <= 0 || ph <= 0) return;
+
+        if (!isLandscape()) {
+            layoutPortraitVideo();
+            syncFullRow();
+            return;
+        }
+
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) videoView.getLayoutParams();
+        if (displayMode == 1) {
+            lp.width = ViewGroup.LayoutParams.MATCH_PARENT;
+            lp.height = ViewGroup.LayoutParams.MATCH_PARENT;
+        } else {
+            float aspect = displayMode == 2 ? 16f / 9f
+                    : displayMode == 3 ? 4f / 3f : videoAspect;
+            if (aspect <= 0f) {
+                lp.width = ViewGroup.LayoutParams.MATCH_PARENT;
+                lp.height = ViewGroup.LayoutParams.MATCH_PARENT;
+            } else {
+                float containerAspect = pw / (float) ph;
+                if (aspect > containerAspect) {
+                    lp.width = ViewGroup.LayoutParams.MATCH_PARENT;
+                    lp.height = (int) (pw / aspect);
+                } else {
+                    lp.height = ViewGroup.LayoutParams.MATCH_PARENT;
+                    lp.width = (int) (ph * aspect);
+                }
+            }
+        }
+        lp.gravity = Gravity.CENTER;
+        videoView.setLayoutParams(lp);
+    }
+
+    /** 只按画面实际形状判断：宽大于高才给「全屏观看」入口 */
+    private void syncFullRow() {
+        if (fullRow == null || isLandscape()) return;
+        boolean wide;
+        ViewGroup.LayoutParams vlp = videoView != null ? videoView.getLayoutParams() : null;
+        if (vlp != null && vlp.width > 0 && vlp.height > 0) {
+            wide = vlp.width > vlp.height;
+        } else {
+            wide = videoAspect > 1.02f;
+        }
+        int before = fullRow.getVisibility();
+        fullRow.setVisibility(wide ? View.VISIBLE : View.GONE);
+        if (wide && before != View.VISIBLE) {
+            fullRow.post(this::alignFullRowToFav);
+        }
+    }
+
+    private void downloadCurrent() {
+        if (downloading) {
+            flashTip("已经在下载了", 1200);
+            return;
+        }
+        if (videoId <= 0) {
+            flashTip("正文视频不支持下载", 1200);
+            return;
+        }
+        final int targetEp = ep;
+        String exist = Store.get(this).localFile(videoId, targetEp);
+        if (exist != null && !exist.isEmpty() && Store.get(this).isFileAlive(exist)) {
+            flashTip("第 " + targetEp + " 集已经下载过了", 1500);
+            return;
+        }
+        hideMore();
+        downloading = true;
+        flashTip("正在获取第 " + targetEp + " 集地址…", 1500);
+        Api.playback(videoId, targetEp, new Api.Cb<String>() {
+            @Override
+            public void ok(String url) {
+                if (url == null || url.isEmpty()) {
+                    downloading = false;
+                    flashTip("这一集没有可下载的地址", 1500);
+                    return;
+                }
+                String series = dramaTitle == null || dramaTitle.isEmpty() ? "未命名" : dramaTitle;
+                HlsDownloader.download(PlayerActivity.this, url, series,
+                        "第" + targetEp + "集.mp4", new HlsDownloader.Cb() {
+                            @Override
+                            public void onProgress(int done, int total, String note) {
+                                runOnUiThread(() -> flashTip("下载中 " + done + "/" + total, 1200));
+                            }
+
+                            @Override
+                            public void onDone(String path) {
+                                downloading = false;
+                                if (path != null && !path.isEmpty()) {
+                                    Store.get(PlayerActivity.this)
+                                            .saveLocalFile(videoId, targetEp, path);
+                                }
+                                runOnUiThread(() -> flashTip(
+                                        "第 " + targetEp + " 集已保存到本地", 1800));
+                            }
+
+                            @Override
+                            public void onErr(String msg) {
+                                downloading = false;
+                                runOnUiThread(() -> flashTip("下载失败：" + msg, 1800));
+                            }
+                        });
             }
 
             @Override
             public void err(String msg) {
-                liked = !target;
-                Store.get(PlayerActivity.this).toggleLike("videolike:" + videoId, ep);
-                syncLikeBtn();
-                flashTip("喜欢没同步成功：" + msg, 1600);
+                downloading = false;
+                flashTip("地址获取失败：" + msg, 1600);
             }
         });
     }
 
-    /** 工具条最右格横屏按钮：点一次切横屏，再点回竖屏（manifest 已配 configChanges，不重建 Activity） */
-    private void buildOrientButton(LinearLayout toolRow) {
-        // 图标按钮：原来的「横屏」两字在横屏铺满时被挤成上下两行，改成固定 36dp 宽的展开图标
-        orientBtn = new FrameLayout(this);
-        orientBtn.setBackground(Ui.stroke(Ui.chipFill(), Ui.chipStroke(), Ui.dp(this, 14), 1));
-        orientBtn.setClickable(true);
-        orientIcon = new android.widget.ImageView(this);
-        orientIcon.setImageResource(R.drawable.ic_expand);
-        orientIcon.setColorFilter(Ui.C_TEXT);
-        orientBtn.addView(orientIcon, new FrameLayout.LayoutParams(
-                Ui.dp(this, 16), Ui.dp(this, 16), Gravity.CENTER));
-        orientBtn.setOnClickListener(v -> toggleOrientation());
-        LinearLayout.LayoutParams lp = chipLp(8);
-        lp.width = Ui.dp(this, 36);
-        lp.height = Ui.dp(this, 29);
-        toolRow.addView(orientBtn, lp);
-        syncOrientIcon();
-    }
-
-    private void toggleOrientation() {
-        boolean land = getResources().getConfiguration().orientation
-                == Configuration.ORIENTATION_LANDSCAPE;
-        if (land) {
-            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
-        } else {
-            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+    private void castToScreen() {
+        hideMore();
+        try {
+            startActivity(new Intent("android.settings.CAST_SETTINGS")
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            flashTip("已打开系统无线投屏", 1200);
+            return;
+        } catch (ActivityNotFoundException ignored) {
+            // 老系统没有 CAST_SETTINGS
         }
-        overlay.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+        try {
+            startActivity(new Intent("android.settings.WIFI_DISPLAY_SETTINGS")
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        } catch (Throwable t) {
+            flashTip("这台设备没有投屏入口", 1500);
+        }
     }
 
-    private void syncOrientIcon() {
-        // 只有图标，横竖屏共用：点一次切横屏，再点回竖屏
-        if (orientIcon != null) orientIcon.setColorFilter(Ui.C_TEXT);
+    private String sleepLabel() {
+        if (sleepAt <= 0L) return "未开启";
+        long left = sleepAt - System.currentTimeMillis();
+        if (left <= 0L) return "已结束";
+        return "剩 " + Math.max(1, left / 60000L) + " 分钟";
+    }
+
+    private void pickSleep() {
+        sleepPick = (sleepPick + 1) % SLEEP_MINUTES.length;
+        int minutes = SLEEP_MINUTES[sleepPick];
+        if (minutes <= 0) {
+            sleepAt = 0L;
+            flashTip("已取消定时关闭", 1200);
+        } else {
+            sleepAt = System.currentTimeMillis() + minutes * 60000L;
+            flashTip(minutes + " 分钟后关闭播放", 1500);
+            ui.postDelayed(sleepCheck, 1000L);
+        }
+        hideMore();
+    }
+
+    private final Runnable sleepCheck = new Runnable() {
+        @Override
+        public void run() {
+            if (sleepAt <= 0L) return;
+            if (System.currentTimeMillis() >= sleepAt) {
+                sleepAt = 0L;
+                if (player != null) player.pause();
+                flashTip("定时关闭：已暂停播放", 1800);
+                return;
+            }
+            ui.postDelayed(this, 1000L);
+        }
+    };
+
+    private void enterPip() {
+        hideMore();
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            flashTip("小窗播放需要 Android 8.0 以上", 1600);
+            return;
+        }
+        try {
+            int w = videoView != null && videoView.getWidth() > 0 ? videoView.getWidth() : 16;
+            int h = videoView != null && videoView.getHeight() > 0 ? videoView.getHeight() : 9;
+            enterPictureInPictureMode(new PictureInPictureParams.Builder()
+                    .setAspectRatio(new Rational(w, h)).build());
+        } catch (Throwable t) {
+            flashTip("小窗播放启动失败：" + t.getClass().getSimpleName(), 1600);
+        }
     }
 
     @Override
-    public void onConfigurationChanged(@NonNull Configuration newConfig) {
-        super.onConfigurationChanged(newConfig);
-        // 旋转后系统栏可能重新出现，重新压回去
-        WindowInsetsControllerCompat ctl =
-                WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
-        ctl.hide(WindowInsetsCompat.Type.systemBars());
-        ctl.setSystemBarsBehavior(
-                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
-        syncOrientIcon();
-        if (overlay != null) {
-            overlay.requestLayout();
-            // 横竖屏切换后重算控制条宽度：横屏铺满屏宽贴边，竖屏悬浮卡片
-            applyOverlayWidth();
-        }
-    }
-
-    /** 横竖屏共用的悬浮控制条：横屏不贴边、不贴底，和竖屏一样是一块悬浮玻璃卡片 */
-    private final java.util.List<View> toolSpacers = new java.util.ArrayList<>();
-
-    /**
-     * 控制条布局（竖屏 / 横屏各一套）。
-     *
-     * 竖屏：左右 12dp、顶栏垫状态栏、底栏离底 16dp，圆角 22dp，工具条紧凑左对齐。
-     * 横屏：同样悬浮（左右 12dp、离底 14dp、圆角 22dp），但顶栏不再垫状态栏高度 ——
-     *       播放器是全屏沉浸的，状态栏本来就不占位，垫进去只会把顶栏压到画面中部；
-     *       工具条改成等宽大按钮（38dp 高、字号 12.5sp、胶囊圆角 19dp），
-     *       均分整行宽度，间距一致，不再是一排挤在左边的小胶囊。
-     */
-    private void applyOverlayWidth() {
-        if (topPanel == null || bottomPanel == null) return;
-        boolean land = getResources().getConfiguration().orientation
-                == android.content.res.Configuration.ORIENTATION_LANDSCAPE;
-        int side = Ui.dp(this, 12);
-        int tint = Ui.darkGlass ? 0x66121522 : 0x66FFFFFF;
-        float rad = Ui.dp(this, 22);
-        float ref = Ui.dp(this, 8);
-
-        FrameLayout.LayoutParams tp = (FrameLayout.LayoutParams) topPanel.getLayoutParams();
-        tp.leftMargin = side;
-        tp.rightMargin = side;
-        tp.topMargin = land ? Ui.dp(this, 10) : Ui.dp(this, 12) + statusBarHeight();
-        topPanel.setLayoutParams(tp);
-        topGlass = new LiquidGlassDrawable(rad, tint, ref, 0f);
-        topPanel.setBackground(topGlass);
-
-        FrameLayout.LayoutParams bp = (FrameLayout.LayoutParams) bottomPanel.getLayoutParams();
-        bp.leftMargin = side;
-        bp.rightMargin = side;
-        bp.bottomMargin = land ? Ui.dp(this, 14) : Ui.dp(this, 16);
-        bottomPanel.setLayoutParams(bp);
-        bottomGlass = new LiquidGlassDrawable(rad, tint, ref, 0f);
-        bottomPanel.setBackground(bottomGlass);
-
-        // 底部卡片内边距：横屏放大一档，进度条与按钮之间留出呼吸空间
-        bottomPanel.setPadding(land ? Ui.dp(this, 18) : Ui.dp(this, 14),
-                land ? Ui.dp(this, 12) : Ui.dp(this, 8),
-                land ? Ui.dp(this, 18) : Ui.dp(this, 14),
-                land ? Ui.dp(this, 14) : Ui.dp(this, 10));
-
-        if (seekRow != null) {
-            LinearLayout.LayoutParams srp = (LinearLayout.LayoutParams) seekRow.getLayoutParams();
-            srp.height = Ui.dp(this, land ? 34 : 30);
-            seekRow.setLayoutParams(srp);
-        }
-        if (timeNow != null) timeNow.setTextSize(land ? 11.5f : 10.5f);
-        if (timeTotal != null) timeTotal.setTextSize(land ? 11.5f : 10.5f);
-
-        styleToolBar(land);
-    }
-
-    /**
-     * 工具条：奇偶位是按钮 / 弹性 spacer。
-     * 横屏给文本按钮 weight=1 均分整行，图标按钮固定 56dp；竖屏恢复紧凑原样。
-     */
-    private void styleToolBar(boolean land) {
-        if (toolRow == null) return;
-        int chipH = Ui.dp(this, land ? 38 : 29);
-        for (int i = 0; i < toolRow.getChildCount(); i++) {
-            View v = toolRow.getChildAt(i);
-            LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) v.getLayoutParams();
-            boolean gap = (i % 2) == 1;
-            if (gap) {
-                // 横屏用等宽按钮铺满，spacer 两种方向都不再参与布局
-                lp.width = 0;
-                lp.height = 1;
-                lp.weight = 0f;
-                v.setLayoutParams(lp);
-                v.setVisibility(View.GONE);
-                continue;
-            }
-            boolean textBtn = v instanceof TextView;
-            boolean orient = (v == orientBtn);
-            if (land) {
-                lp.height = chipH;
-                lp.weight = textBtn ? 1f : 0f;
-                lp.width = textBtn ? 0 : Ui.dp(this, 56);
-                if (textBtn) {
-                    TextView t = (TextView) v;
-                    t.setTextSize(12.5f);
-                    t.setPadding(0, 0, 0, 0);
-                    t.setBackground(Ui.stroke(Ui.chipFill(), Ui.chipStroke(), Ui.dp(this, 19), 1));
-                } else {
-                    v.setBackground(Ui.stroke(Ui.chipFill(), Ui.chipStroke(), Ui.dp(this, 19), 1));
-                }
-                scaleIcon(v, land ? 19 : (orient ? 16 : 15));
-            } else {
-                lp.weight = 0f;
-                if (textBtn) {
-                    lp.width = ViewGroup.LayoutParams.WRAP_CONTENT;
-                    lp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
-                    TextView t = (TextView) v;
-                    t.setTextSize(11f);
-                    t.setPadding(Ui.dp(this, 9), Ui.dp(this, 6), Ui.dp(this, 9), Ui.dp(this, 6));
-                    t.setBackground(Ui.stroke(Ui.chipFill(), Ui.chipStroke(), Ui.dp(this, 14), 1));
-                } else if (orient) {
-                    lp.width = Ui.dp(this, 36);
-                    lp.height = Ui.dp(this, 29);
-                    v.setBackground(Ui.stroke(Ui.chipFill(), Ui.chipStroke(), Ui.dp(this, 14), 1));
-                } else {
-                    lp.width = Ui.dp(this, 32);
-                    lp.height = Ui.dp(this, 32);
-                    v.setBackground(Ui.stroke(Ui.chipFill(), Ui.chipStroke(), Ui.dp(this, 14), 1));
-                }
-                if (!textBtn) scaleIcon(v, orient ? 16 : 15);
-            }
-            v.setLayoutParams(lp);
-        }
-    }
-
-    /** 图标按钮里的图标跟着按钮一起放大（横屏大按钮里 15dp 的图标会显小） */
-    private void scaleIcon(View button, int dp) {
-        if (!(button instanceof android.view.ViewGroup)) return;
-        android.view.ViewGroup g = (android.view.ViewGroup) button;
-        for (int k = 0; k < g.getChildCount(); k++) {
-            View child = g.getChildAt(k);
-            if (!(child instanceof android.widget.ImageView)) continue;
-            android.view.ViewGroup.LayoutParams lp = child.getLayoutParams();
-            lp.width = Ui.dp(this, dp);
-            lp.height = Ui.dp(this, dp);
-            child.setLayoutParams(lp);
-        }
-    }
-
-    private TextView toolChip(String text) {
-        TextView t = Ui.text(this, text, 11f, Ui.C_TEXT);
-        t.setGravity(Gravity.CENTER);
-        t.setPadding(Ui.dp(this, 9), Ui.dp(this, 6), Ui.dp(this, 9), Ui.dp(this, 6));
-        t.setBackground(Ui.stroke(Ui.chipFill(), Ui.chipStroke(), Ui.dp(this, 14), 1));
-        t.setClickable(true);
-        return t;
-    }
-
-    private LinearLayout.LayoutParams chipLp(int leftMargin) {
-        LinearLayout.LayoutParams lp = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.leftMargin = Ui.dp(this, leftMargin);
-        return lp;
-    }
-
-    private void buildSheet() {
-        epSheet = Ui.col(this);
-        epSheet.setBackground(Ui.liquidPanel(this, Ui.dp(this, 24)));
-        epSheet.setPadding(Ui.dp(this, 16), Ui.dp(this, 14), Ui.dp(this, 16), Ui.dp(this, 18));
-        int h = (int) (getResources().getDisplayMetrics().heightPixels * 0.52f);
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, h);
-        lp.gravity = Gravity.BOTTOM;
-        lp.leftMargin = Ui.dp(this, 10);
-        lp.rightMargin = Ui.dp(this, 10);
-        lp.bottomMargin = Ui.dp(this, 10);
-        overlay.addView(epSheet, lp);
-
-        LinearLayout head = Ui.row(this);
-        head.addView(Ui.bold(this, "选集", 14f, Ui.C_TEXT));
-        View f = new View(this);
-        LinearLayout.LayoutParams flp = Ui.lp(0, 1);
-        flp.weight = 1f;
-        head.addView(f, flp);
-        TextView close = Ui.text(this, "关闭", 12f, Ui.C_AMBER);
-        close.setOnClickListener(v -> toggleSheet());
-        head.addView(close);
-        epSheet.addView(head);
-
-        ScrollView scroll = new ScrollView(this);
-        LinearLayout.LayoutParams slp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, 0);
-        slp.weight = 1f;
-        slp.topMargin = Ui.dp(this, 10);
-        epSheet.addView(scroll, slp);
-
-        epGrid = new GridLayout(this);
-        epGrid.setColumnCount(5);
-        scroll.addView(epGrid);
-
-        epSheet.setTranslationY(h + Ui.dp(this, 40));
-        epSheet.setVisibility(View.GONE);
-    }
-
-    // ------------------------------------------------------------------ 手势
-
-    private void installGestures() {
-        gesture = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
-            @Override
-            public boolean onDoubleTap(@NonNull MotionEvent e) {
-                // 双击分区：中间=暂停/播放，左=后退10s，右=快进10s；与单击行为共存
-                if (gestureMode == G_NONE && player != null) {
-                    int w = overlay.getWidth();
-                    float x = e.getX();
-                    if (w > 0 && x < w / 3f) {
-                        jumpBy(-10_000L, "« 后退 10 秒");
-                    } else if (w > 0 && x > w * 2f / 3f) {
-                        jumpBy(10_000L, "快进 10 秒 »");
-                    } else {
-                        boolean playing = player.isPlaying();
-                        togglePlay();
-                        if (!controlsVisible) flashTip(playing ? "⏸ 已暂停" : "▶ 播放中", 800);
-                    }
-                }
-                return true;
-            }
-
-            @Override
-            public boolean onSingleTapConfirmed(@NonNull MotionEvent e) {
-                if (gestureMode != G_NONE || boosting) return true;
-                // 单击只切控制栏；左右快进/倒退改由双击触发，防止误触
-                toggleControls();
-                return true;
-            }
-        });
-
-        overlay.setOnTouchListener((v, e) -> {
-            gesture.onTouchEvent(e);
-            switch (e.getActionMasked()) {
-                case MotionEvent.ACTION_DOWN:
-                    downX = e.getX();
-                    downY = e.getRawY();
-                    downTime = SystemClock.uptimeMillis();
-                    fingerMoved = false;
-                    gestureMode = G_NONE;
-                    if (speedMenuOpen) {
-                        closeSpeedMenu();
-                        downY = -1f;
-                        return true;
-                    }
-                    startPos = player != null ? player.getCurrentPosition() : 0L;
-                    if (!boostLocked && player != null) ui.postDelayed(longPressTask, LONG_PRESS_MS);
-                    break;
-
-                case MotionEvent.ACTION_MOVE: {
-                    if (downY < 0f) break;
-                    float dx = e.getX() - downX;
-                    float dy = downY - e.getRawY();      // 正数 = 上滑
-                    float adx = Math.abs(dx), ady = Math.abs(dy);
-                    int slop = Ui.dp(this, 8);
-
-                    // 长按已触发 2x 后：上滑锁定倍速、下滑恢复倍速。
-                    // 与「未长按时的上下滑调亮度/音量」按 boosting 状态共存、互不干扰。
-                    if (boosting) {
-                        int lock = lockThresholdPx(e);
-                        if (!boostLocked && dy >= lock) {
-                            lockBoost();
-                        } else if (boostLocked && dy <= -lock) {
-                            unlockBoost();
-                        }
-                        break;
-                    }
-
-                    if (gestureMode == G_NONE && (adx > slop || ady > slop)) {
-                        ui.removeCallbacks(longPressTask);
-                        fingerMoved = true;
-                        if (adx > ady * 1.2f && durationMs > 0) {
-                            gestureMode = G_SEEK;       // 横向主导 → 拖进度
-                        }
-                    }
-
-                    if (gestureMode == G_SEEK) {
-                        // 灵敏度 0.5：整屏宽滑动 = 半段时长，避免轻微横滑就跳很远
-                        long delta = (long) (dx / Math.max(1, overlay.getWidth()) * durationMs * 0.5f);
-                        long target = Math.max(0, Math.min(durationMs, startPos + delta));
-                        seek.setProgress((int) (target * 1000L / durationMs));
-                        timeNow.setText(Ui.hhmmss((int) target));
-                        flashTip("⏱ " + Ui.hhmmss((int) target) +
-                                "  (" + (delta >= 0 ? "+" : "") + (delta / 1000) + "s)", 1200);
-                    }
-                    break;
-                }
-
-                case MotionEvent.ACTION_UP:
-                case MotionEvent.ACTION_CANCEL:
-                    ui.removeCallbacks(longPressTask);
-                    if (gestureMode == G_SEEK && durationMs > 0) {
-                        player.seekTo((long) durationMs * seek.getProgress() / 1000L);
-                        vibrate();
-                    }
-                    if (boosting && !boostLocked) stopBoost();
-                    gestureMode = G_NONE;
-                    downY = -1f;
-                    break;
-
-                default:
-                    break;
-            }
-            return true;
-        });
-    }
-
-    /** 相对当前位置跳转（带画面提示 + 震动） */
-    private void jumpBy(long deltaMs, String label) {
-        if (player == null) return;
-        long target = Math.max(0L, Math.min(player.getDuration(), player.getCurrentPosition() + deltaMs));
-        player.seekTo(target);
-        vibrate();
-        flashTip(label + "  " + Ui.hhmmss((int) target), 900);
-    }
-
-    private void vibrate() {
-        overlay.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY,
-                HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING);
-    }
-
-    /** 自适应比例：按显示模式在黑底上排布画面 */
-    private void applyVideoAspect() {
-        if (videoView == null || videoView.getParent() == null) return;
-        View host = (View) videoView.getParent();
-        int pw = host.getWidth(), ph = host.getHeight();
-        if (pw <= 0 || ph <= 0) return;   // 未布局，onSizeChanged 后会再来
-        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) videoView.getLayoutParams();
-        float aspect = 0f;   // 0 = 铺满
-        if (displayMode == 0) {
-            aspect = videoAspect;             // 自适应：用视频原比例
-        } else if (displayMode == 2) {
-            aspect = 16f / 9f;                // 强制 16:9
-        } else if (displayMode == 3) {
-            aspect = 4f / 3f;                 // 强制 4:3
-        }
-        if (aspect <= 0f) {
-            lp.width = ViewGroup.LayoutParams.MATCH_PARENT;
-            lp.height = ViewGroup.LayoutParams.MATCH_PARENT;
+    public void onPictureInPictureModeChanged(boolean inPip,
+                                              @NonNull Configuration newConfig) {
+        super.onPictureInPictureModeChanged(inPip, newConfig);
+        if (inPip) {
+            setControlsAlpha(0f, 0);
+            if (moreLayer != null) moreLayer.setVisibility(View.GONE);
+            if (panelLayer != null) panelLayer.setVisibility(View.GONE);
         } else {
-            float containerAspect = pw / (float) ph;
-            if (aspect > containerAspect) {
-                // 目标比例更宽：以宽为准，上下留黑边
-                lp.width = ViewGroup.LayoutParams.MATCH_PARENT;
-                lp.height = (int) (pw / aspect);
-            } else {
-                // 目标比例更高：以高为准，左右留黑边
-                lp.height = ViewGroup.LayoutParams.MATCH_PARENT;
-                lp.width = (int) (ph * aspect);
-            }
-        }
-        lp.gravity = android.view.Gravity.CENTER;
-        videoView.setLayoutParams(lp);
-    }
-
-    // ------------------------------------------------ 顶/底栏视频帧采样（真 Liquid Glass）
-
-    /** 每 300ms 从 TextureView 取一帧，裁出面板对应区域喂给液态玻璃 drawable */
-    private final Runnable frameSampler = new Runnable() {
-        @Override
-        public void run() {
-            if (videoView != null && videoView.isAvailable()) {
-                Bitmap full = videoView.getBitmap(360, 640);
-                if (full != null) {
-                    applyFrame(full, topGlass, topPanel, true);
-                    applyFrame(full, bottomGlass, bottomPanel, false);
-                    full.recycle();
-                }
-            }
-            ui.postDelayed(this, 300L);
-        }
-    };
-
-    /** 全帧按面板在屏幕中的比例裁剪；延迟 400ms 回收上一帧，保证跨过一次绘制 */
-    private void applyFrame(Bitmap full, LiquidGlassDrawable glass, View panel, boolean isTop) {
-        if (full == null || glass == null || panel == null || panel.getWidth() <= 0) return;
-        int[] loc = new int[2];
-        panel.getLocationInWindow(loc);
-        int[] vloc = new int[2];
-        videoView.getLocationInWindow(vloc);
-        int px = loc[0] - vloc[0], py = loc[1] - vloc[1];
-        float sx = full.getWidth() / (float) Math.max(1, videoView.getWidth());
-        float sy = full.getHeight() / (float) Math.max(1, videoView.getHeight());
-        int l = Math.max(0, Math.round(px * sx));
-        int t = Math.max(0, Math.round(py * sy));
-        int rt = Math.min(full.getWidth(), Math.round((px + panel.getWidth()) * sx));
-        int bm = Math.min(full.getHeight(), Math.round((py + panel.getHeight()) * sy));
-        if (rt - l <= 4 || bm - t <= 4) return;
-        try {
-            Bitmap crop = Bitmap.createBitmap(full, l, t, rt - l, bm - t);
-            Bitmap old = glass.backdrop();
-            glass.setBackdrop(crop);
-            if (old != null && !old.isRecycled()) {
-                if (isTop) { final Bitmap p = pendingTop; pendingTop = old;
-                    if (p != null) ui.postDelayed(() -> { if (!p.isRecycled()) p.recycle(); }, 400L);
-                } else { final Bitmap p = pendingBottom; pendingBottom = old;
-                    if (p != null) ui.postDelayed(() -> { if (!p.isRecycled()) p.recycle(); }, 400L);
-                }
-            }
-        } catch (Throwable ignore) {
+            controlsVisible = true;
+            setControlsAlpha(1f, 150);
+            scheduleHide();
         }
     }
 
-    private void recyclePending() {
-        if (pendingTop != null && !pendingTop.isRecycled()) pendingTop.recycle();
-        if (pendingBottom != null && !pendingBottom.isRecycled()) pendingBottom.recycle();
-    }
+    // ================================================================ 提示
 
-    /** 快速滑动时阈值降到 62%，慢速拖动保持完整阈值，兼顾手感与误触 */
-    private int lockThresholdPx(MotionEvent e) {
-        int base = Ui.dp(this, LOCK_DP);
-        if (downY < 0f) return base;
-        float dt = Math.max(1f, SystemClock.uptimeMillis() - downTime);
-        float speedPx = Math.abs(downY - e.getRawY()) / dt * 1000f;
-        return speedPx > Ui.dp(this, 900) ? Math.round(base * 0.62f) : base;
-    }
-
-    private final Runnable longPressTask = new Runnable() {
-        @Override
-        public void run() {
-            if (!fingerMoved) startBoost();
-        }
-    };
-
-    /** 长按起播：倍速平滑推到目标档，提示常驻（手指仍按住） */
-    private void startBoost() {
-        if (boosting || player == null) return;
-        boosting = true;
-        boostLocked = false;
-        boostSpeed = boostTarget();
-        animateSpeed(boostSpeed, 130);
-        boostTip.animate().cancel();
-        ui.removeCallbacks(hideTipTask);
-        boostTip.setAlpha(1f);
-        boostTip.setVisibility(View.VISIBLE);
-        boostTip.setText(fmtSpeed(boostSpeed) + " 播放中 · 上滑锁定");
-    }
-
-    /** 上滑越过阈值：锁定当前档位，提示闪现后自动消失 */
-    private void lockBoost() {
-        if (boostLocked) return;
-        boostLocked = true;
-        boosting = true;
-        animateSpeed(boostSpeed, 90);
-        flashTip("已锁定 " + fmtSpeed(boostSpeed) + " · 下滑恢复", 1100);
-        overlay.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
-    }
-
-    /** 下滑越过阈值：撤销 2x 回到基础倍速 */
-    private void unlockBoost() {
-        if (!boostLocked) return;
-        boostLocked = false;
-        boosting = false;
-        animateSpeed(speed, 160);
-        flashTip("已恢复 " + fmtSpeed(speed), 900);
-        overlay.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
-    }
-
-    /** 松手且未锁定：回到基础倍速，并在画面中央给一条恢复提示 */
-    private void stopBoost() {
-        boolean wasBoosted = boosting;
-        boosting = false;
-        boostLocked = false;
-        animateSpeed(speed, 140);
-        if (wasBoosted) {
-            flashTip("已恢复 " + fmtSpeed(speed), 900);
-        } else {
-            hideTipNow();
-        }
-    }
-
-    private void animateSpeed(final float target, int durationMs) {
-        if (player == null) return;
-        if (speedAnim != null) speedAnim.cancel();
-        final float from = player.getPlaybackParameters().speed;
-        if (Math.abs(from - target) < 0.001f) {
-            player.setPlaybackSpeed(target);
-            return;
-        }
-        speedAnim = ValueAnimator.ofFloat(from, target);
-        speedAnim.setDuration(durationMs);
-        speedAnim.addUpdateListener(a -> {
-            if (player != null) player.setPlaybackSpeed((float) a.getAnimatedValue());
-        });
-        speedAnim.start();
-    }
-
-    private static String fmtSpeed(float s) {
-        if (Math.abs(s - Math.round(s)) < 0.001f) return ((int) s) + ".0x";
-        return s + "x";
-    }
-
-    /** 短暂提示：显示 holdMs 后自动淡出，不留常驻浮层 */
     private void flashTip(String text, long holdMs) {
+        if (boostTip == null) return;
         ui.removeCallbacks(hideTipTask);
         boostTip.animate().cancel();
         boostTip.setText(text);
@@ -1308,6 +840,7 @@ public class PlayerActivity extends AppCompatActivity {
     }
 
     private void hideTipNow() {
+        if (boostTip == null) return;
         ui.removeCallbacks(hideTipTask);
         boostTip.animate().cancel();
         boostTip.setAlpha(0f);
@@ -1317,12 +850,13 @@ public class PlayerActivity extends AppCompatActivity {
     private final Runnable hideTipTask = new Runnable() {
         @Override
         public void run() {
+            if (boostTip == null) return;
             boostTip.animate().alpha(0f).setDuration(170)
                     .withEndAction(() -> boostTip.setVisibility(View.GONE)).start();
         }
     };
 
-    // ------------------------------------------------------------------ 数据
+    // ================================================================ 数据
 
     private void loadEpisodes() {
         Api.detail(videoId, new Api.Cb<Models.Detail>() {
@@ -1331,24 +865,42 @@ public class PlayerActivity extends AppCompatActivity {
                 episodes.clear();
                 episodes.addAll(d.episodes);
                 cover = d.info.cover;
+                synopsisText = d.info.desc == null ? "" : d.info.desc;
+                dramaFinished = d.info.finished;
                 epCount = d.info.epCount > 0 ? d.info.epCount : d.episodes.size();
                 if (dramaTitle.isEmpty()) dramaTitle = d.info.title;
+                if (titleLine != null) titleLine.setText(dramaTitle);
+                if (epPill != null) {
+                    if (isLandscape()) epPill.setText("选集");
+                    else epPill.setText(epPillText());
+                }
                 buildEpisodeGrid();
+                syncFavorite(false);
+                refreshHotLine();
+                loadHeatComment();
             }
 
             @Override
             public void err(String msg) {
-                // 选集拉取失败不影响起播
             }
         });
     }
 
+    private String epPillText() {
+        String state = dramaFinished ? "已完结" : "连载中";
+        if (epCount > 0) return "选集 · " + state + " · 全 " + epCount + " 集";
+        return "选集";
+    }
+
     private void buildEpisodeGrid() {
+        if (epGrid == null) return;
         epGrid.removeAllViews();
         int col = 5;
         int gap = Ui.dp(this, 8);
-        int widthPx = getResources().getDisplayMetrics().widthPixels - Ui.dp(this, 52);
-        int cellW = (widthPx - gap * (col - 1)) / col;
+        int screen = isLandscape()
+                ? (int) (getResources().getDisplayMetrics().widthPixels * 0.46f)
+                : getResources().getDisplayMetrics().widthPixels;
+        int cellW = (screen - Ui.dp(this, 40) - gap * (col - 1)) / col;
         for (int i = 0; i < episodes.size(); i++) {
             final int num = episodes.get(i).ep;
             TextView chip = Ui.text(this, String.valueOf(num), 12f,
@@ -1359,7 +911,7 @@ public class PlayerActivity extends AppCompatActivity {
                     ? Ui.round(Ui.C_AMBER, Ui.dp(this, 10))
                     : Ui.stroke(Ui.chipFill(), Ui.chipStroke(), Ui.dp(this, 10), 1));
             chip.setOnClickListener(v -> {
-                toggleSheet();
+                closePanel();
                 switchTo(num);
             });
             GridLayout.LayoutParams lp = new GridLayout.LayoutParams();
@@ -1372,9 +924,10 @@ public class PlayerActivity extends AppCompatActivity {
         }
     }
 
+    // ================================================================ 播放
+
     private void prepare() {
-        statusTip.setVisibility(View.VISIBLE);
-        statusTip.setText("正在获取播放地址…");
+        statusTip.setVisibility(View.GONE);
         statusTip.setOnClickListener(null);
         final int targetEp = ep;
         restoredPosition = false;
@@ -1383,9 +936,7 @@ public class PlayerActivity extends AppCompatActivity {
             startStream(streamUrl);
             return;
         }
-        // 已下载过的集：直接播本地文件（离线也能看，联网时也省流量）
         String localUri = Store.get(this).localFile(videoId, targetEp);
-        // 播之前先探活：文件被外部删了就别再指着它，改在线播并提示
         if (localUri != null && !localUri.isEmpty()
                 && !Store.get(this).isFileAlive(localUri)) {
             Store.get(this).clearLocalFile(videoId, targetEp);
@@ -1395,8 +946,7 @@ public class PlayerActivity extends AppCompatActivity {
         if (localUri != null && !localUri.isEmpty()) {
             statusTip.setVisibility(View.GONE);
             startLocal(localUri);
-            epLabel.setText("第 " + targetEp + " 集 · 本地");
-            flashTip("正在播放已缓存的第 " + targetEp + " 集", 1400);
+            setEpTitle(targetEp);
             watchLocalPlayback(targetEp);
             return;
         }
@@ -1410,12 +960,11 @@ public class PlayerActivity extends AppCompatActivity {
                 player.setPlaybackSpeed(boostLocked ? boostSpeed : speed);
                 player.prepare();
                 player.setPlayWhenReady(true);
-                epLabel.setText("第 " + targetEp + " 集");
+                setEpTitle(targetEp);
             }
 
             @Override
             public void err(String msg) {
-                // 网络挂了再兜一次本地文件（比如表里没记、但文件确实在）
                 String fallback = Store.get(PlayerActivity.this).localFile(videoId, targetEp);
                 if (fallback == null || fallback.isEmpty()) {
                     fallback = MediaSave.findDownloaded(PlayerActivity.this,
@@ -1425,7 +974,7 @@ public class PlayerActivity extends AppCompatActivity {
                     Store.get(PlayerActivity.this).saveLocalFile(videoId, targetEp, fallback);
                     statusTip.setVisibility(View.GONE);
                     startLocal(fallback);
-                    epLabel.setText("第 " + targetEp + " 集 · 本地");
+                    setEpTitle(targetEp);
                     flashTip("离线播放：第 " + targetEp + " 集（本地缓存）", 1600);
                     return;
                 }
@@ -1436,16 +985,21 @@ public class PlayerActivity extends AppCompatActivity {
         });
     }
 
-    /**
-     * 本地缓存播放守护：合并出来的 mp4 偶尔没有可用的索引（moov/关键帧），
-     * ExoPlayer 既不报错、画面也不动，表现就是一片黑。
-     * 4 秒还没走出去就放弃本地文件：清掉记录、改在线播放，用户看到的是自动切源。
-     */
+    private void setEpTitle(int targetEp) {
+        if (epLabel == null) return;
+        if (isLandscape()) {
+            epLabel.setText((dramaTitle == null || dramaTitle.isEmpty() ? "" : dramaTitle + "  ")
+                    + "第 " + targetEp + " 集");
+        } else {
+            epLabel.setText("第 " + targetEp + " 集");
+        }
+    }
+
     private void watchLocalPlayback(final int targetEp) {
         ui.postDelayed(() -> {
             if (!playingLocal || player == null) return;
             if (ep != targetEp) return;
-            if (player.getPlaybackState() == androidx.media3.common.Player.STATE_ENDED) return;
+            if (player.getPlaybackState() == Player.STATE_ENDED) return;
             if (player.getCurrentPosition() >= 400) return;
             playingLocal = false;
             player.stop();
@@ -1457,7 +1011,6 @@ public class PlayerActivity extends AppCompatActivity {
         }, 4200L);
     }
 
-    /** 播本地文件（content:// 或绝对路径）：绕过边播边缓存，直接交给 Extractor */
     private void startLocal(String uri) {
         currentUrl = uri;
         playingLocal = true;
@@ -1465,7 +1018,7 @@ public class PlayerActivity extends AppCompatActivity {
         try {
             androidx.media3.exoplayer.source.MediaSource ms =
                     new androidx.media3.exoplayer.source.ProgressiveMediaSource.Factory(
-                            new androidx.media3.datasource.DefaultDataSource.Factory(this))
+                            new DefaultDataSource.Factory(this))
                             .createMediaSource(MediaItem.fromUri(uri));
             player.setMediaSource(ms);
         } catch (Throwable t) {
@@ -1489,7 +1042,8 @@ public class PlayerActivity extends AppCompatActivity {
     private void switchTo(int target) {
         if (!streamUrl.isEmpty()) return;
         saveHistory();
-        // 上一集的地址留给 evictPrevious 用，切过去后删掉它的缓存
+        if (cardNext != null) cardNext.setTag(null);
+        if (cardPrev != null) cardPrev.setTag(null);
         final String prevUrl = currentUrl;
         if (nextLoader != null) {
             nextLoader.release();
@@ -1498,33 +1052,14 @@ public class PlayerActivity extends AppCompatActivity {
         }
         ep = target;
         startMs = 0;
-        epLabel.setText("第 " + ep + " 集");
+        setEpTitle(ep);
+        if (epPill != null) epPill.setText(isLandscape() ? "选集" : epPillText());
         buildEpisodeGrid();
-        liked = Store.get(this).isLiked("videolike:" + videoId, ep);
-        syncLikeBtn();
+        syncLike();
+        refreshHotLine();
+        loadHeatComment();
         prepare();
-        // 新的一集开始播 = 上一集的缓存可以删了
         ui.postDelayed(() -> evictPrevious(prevUrl), 1200L);
-    }
-
-    /** 上一集/下一集图标按钮（32dp，与全屏键同规格） */
-    private void buildEpisodeStepButton(LinearLayout toolRow, final boolean prev) {
-        FrameLayout wrap = new FrameLayout(this);
-        wrap.setBackground(Ui.stroke(Ui.chipFill(), Ui.chipStroke(), Ui.dp(this, 14), 1));
-        wrap.setClickable(true);
-        ImageView ic = new ImageView(this);
-        ic.setImageResource(prev ? R.drawable.ic_skip_prev : R.drawable.ic_skip_next);
-        ic.setColorFilter(Ui.C_TEXT);
-        wrap.addView(ic, new FrameLayout.LayoutParams(
-                Ui.dp(this, 15), Ui.dp(this, 15), Gravity.CENTER));
-        wrap.setOnClickListener(v -> {
-            if (prev) playPrev();
-            else playNext();
-        });
-        int side = Ui.dp(this, 32);
-        LinearLayout.LayoutParams lp = Ui.lp(side, side);
-        lp.leftMargin = Ui.dp(this, 6);
-        toolRow.addView(wrap, lp);
     }
 
     private void playPrev() {
@@ -1541,16 +1076,12 @@ public class PlayerActivity extends AppCompatActivity {
                 break;
             }
         }
-        if (idx > 0) {
-            switchTo(episodes.get(idx - 1).ep);
-        } else {
-            Toast.makeText(this, "已是第一集", Toast.LENGTH_SHORT).show();
-        }
+        if (idx > 0) switchTo(episodes.get(idx - 1).ep);
+        else Toast.makeText(this, "已是第一集", Toast.LENGTH_SHORT).show();
     }
 
     private void playNext() {
         if (!streamUrl.isEmpty()) {
-            // 直链模式没有下一集，播完停在最后一帧
             if (player != null) player.pause();
             return;
         }
@@ -1565,91 +1096,40 @@ public class PlayerActivity extends AppCompatActivity {
                 break;
             }
         }
-        if (idx >= 0 && idx + 1 < episodes.size()) {
-            switchTo(episodes.get(idx + 1).ep);
-        } else {
-            Toast.makeText(this, "已是最后一集", Toast.LENGTH_SHORT).show();
-        }
+        if (idx >= 0 && idx + 1 < episodes.size()) switchTo(episodes.get(idx + 1).ep);
+        else Toast.makeText(this, "已是最后一集", Toast.LENGTH_SHORT).show();
     }
 
-    // ------------------------------------------------------------- 交互/控制
+    private boolean isLocked() {
+        return locked;
+    }
 
     private void togglePlay() {
+        if (locked) return;
         if (player.isPlaying()) player.pause();
         else player.play();
     }
 
     private void syncCenter() {
-        centerBtn.setImageResource(player.isPlaying() ? R.drawable.ic_pause : R.drawable.ic_play);
+        if (centerBtn == null || player == null) return;
+        centerBtn.setImageResource(player.isPlaying()
+                ? R.drawable.ic_pause : R.drawable.ic_play);
+        boolean show = !player.isPlaying();
+        if (centerWrap != null) centerWrap.setVisibility(show ? View.VISIBLE : View.GONE);
     }
 
-    private void setCenter(float alpha, int durationMs) {
-        centerWrap.animate().alpha(alpha).setDuration(durationMs)
-                .withEndAction(() -> centerWrap.setVisibility(alpha > 0f ? View.VISIBLE : View.INVISIBLE))
+    private void setCenter(float alpha, int ms) {
+        if (centerWrap == null) return;
+        centerWrap.animate().alpha(alpha).setDuration(ms)
+                .withEndAction(() -> {
+                    boolean show = player != null && !player.isPlaying();
+                    centerWrap.setVisibility(alpha > 0f && show ? View.VISIBLE : View.GONE);
+                })
                 .start();
     }
 
-    private void toggleControls() {
-        if (speedMenuOpen) {
-            closeSpeedMenu();
-            return;
-        }
-        controlsVisible = !controlsVisible;
-        float target = controlsVisible ? 1f : 0f;
-        topPanel.animate().alpha(target).setDuration(180).start();
-        bottomPanel.animate().alpha(target).setDuration(180).start();
-        setCenter(target, 180);
-        if (controlsVisible) scheduleHide();
-    }
+    // ================================================================ 预缓存
 
-    private void scheduleHide() {
-        ui.removeCallbacks(hideTask);
-        if (player != null && player.isPlaying() && !sheetOpen) {
-            ui.postDelayed(hideTask, 4200);
-        }
-    }
-
-    private final Runnable hideTask = new Runnable() {
-        @Override
-        public void run() {
-            if (sheetOpen) return;
-            if (speedMenuOpen) return;
-            controlsVisible = false;
-            topPanel.animate().alpha(0f).setDuration(220).start();
-            bottomPanel.animate().alpha(0f).setDuration(220).start();
-            setCenter(0f, 220);
-        }
-    };
-
-    private void toggleSheet() {
-        sheetOpen = !sheetOpen;
-        if (sheetOpen) {
-            ui.removeCallbacks(hideTask);
-            epSheet.setVisibility(View.VISIBLE);
-            epSheet.animate().translationY(0f).setDuration(240).start();
-            topPanel.animate().alpha(0f).setDuration(160).start();
-            bottomPanel.animate().alpha(0f).setDuration(160).start();
-            setCenter(0f, 160);
-        } else {
-            int h = epSheet.getHeight() == 0
-                    ? (int) (getResources().getDisplayMetrics().heightPixels * 0.52f)
-                    : epSheet.getHeight();
-            epSheet.animate().translationY(h + Ui.dp(this, 40)).setDuration(200)
-                    .withEndAction(() -> epSheet.setVisibility(View.GONE)).start();
-            controlsVisible = true;
-            topPanel.animate().alpha(1f).setDuration(160).start();
-            bottomPanel.animate().alpha(1f).setDuration(160).start();
-            setCenter(1f, 160);
-            scheduleHide();
-        }
-    }
-
-    // ------------------------------------------------------------------ 预缓存
-
-    /**
-     * 磁盘缓存目录：app 私有，卸载即清；上限 180MB，超出按 LRU 淘汰（不会无限膨胀）。
-     * SimpleCache 带文件锁，同一进程只能有一个实例 —— 做成静态单例，Activity 重建不重复建。
-     */
     private SimpleCache buildMediaCache() {
         synchronized (PlayerActivity.class) {
             if (sMediaCache != null) return sMediaCache;
@@ -1667,24 +1147,17 @@ public class PlayerActivity extends AppCompatActivity {
         }
     }
 
-    /**
-     * 清理缓存前调用：先 release 掉 SimpleCache（它握着 media_cache 里的文件锁与索引），
-     * 否则直接删目录会留下半删状态 —— 下次播放读到坏索引就整段播不动。
-     * 释放后置空，下次进播放器由 buildMediaCache() 重新建。
-     */
     public static void releaseMediaCacheForClean() {
         synchronized (PlayerActivity.class) {
             if (sMediaCache == null) return;
             try {
                 sMediaCache.release();
             } catch (Throwable ignored) {
-                // 已经释放过
             }
             sMediaCache = null;
         }
     }
 
-    /** 下一集的 URL（按当前选集表顺推；没有下一集返回空） */
     private int nextEpNumber() {
         if (streamUrl.isEmpty() || videoId <= 0) return 0;
         if (episodes.isEmpty()) return ep + 1;
@@ -1696,10 +1169,6 @@ public class PlayerActivity extends AppCompatActivity {
         return 0;
     }
 
-    /**
-     * 静默预载下一集：单独的 ExoPlayer 只 prepare 不播，写入同一个 SimpleCache。
-     * 不做 seek、不绑视图，开销只有后台网络 + 解码探测。
-     */
     private void preloadNext() {
         final int nextEp = nextEpNumber();
         if (nextEp <= 0 || cacheFactory == null) return;
@@ -1714,10 +1183,9 @@ public class PlayerActivity extends AppCompatActivity {
                         nextLoader.release();
                         nextLoader = null;
                     }
-                    androidx.media3.exoplayer.DefaultLoadControl lc =
-                            new androidx.media3.exoplayer.DefaultLoadControl.Builder()
-                                    .setBufferDurationsMs(60000, 120000, 2000, 4000)
-                                    .build();
+                    DefaultLoadControl lc = new DefaultLoadControl.Builder()
+                            .setBufferDurationsMs(60000, 120000, 2000, 4000)
+                            .build();
                     nextLoader = new ExoPlayer.Builder(PlayerActivity.this)
                             .setLoadControl(lc)
                             .setMediaSourceFactory(new DefaultMediaSourceFactory(cacheFactory))
@@ -1734,20 +1202,19 @@ public class PlayerActivity extends AppCompatActivity {
         });
     }
 
-    /** 切集后清上一集缓存（需求：看完下一集就删上一集，控制占用） */
     private void evictPrevious(String prevUrl) {
         if (prevUrl == null || prevUrl.isEmpty() || mediaCache == null) return;
         try {
-            // 缓存 key 直接用 URL（CacheDataSource 的默认口径）
-            String cacheKey = prevUrl;
             java.util.Set<androidx.media3.datasource.cache.CacheSpan> spans =
-                    mediaCache.getCachedSpans(cacheKey);
+                    mediaCache.getCachedSpans(prevUrl);
             for (androidx.media3.datasource.cache.CacheSpan sp : spans) {
                 mediaCache.removeSpan(sp);
             }
         } catch (Throwable ignored) {
         }
     }
+
+    // ================================================================ 进度 / 历史
 
     private void startTicker() {
         ui.post(new Runnable() {
@@ -1756,22 +1223,31 @@ public class PlayerActivity extends AppCompatActivity {
                 if (player != null) {
                     long pos = player.getCurrentPosition();
                     if (durationMs <= 0) durationMs = (int) Math.max(0, player.getDuration());
-                    if (!dragging && durationMs > 0) {
-                        seek.setProgress((int) (pos * 1000 / durationMs));
-                        timeNow.setText(Ui.hhmmss(pos));
-                        timeTotal.setText(Ui.hhmmss(durationMs));
+                    if (!dragging && durationMs > 0 && seek != null) {
+                        // 值没变就不 set：SeekBar 每次 setProgress 都会 invalidate + 重绘
+                        int prog = (int) (pos * 1000 / durationMs);
+                        if (seek.getProgress() != prog) seek.setProgress(prog);
+                        if (timeNow != null) {
+                            String t = Ui.hhmmss(pos);
+                            if (!t.contentEquals(timeNow.getText())) timeNow.setText(t);
+                        }
+                        if (timeTotal != null) {
+                            String t = Ui.hhmmss(durationMs);
+                            if (!t.contentEquals(timeTotal.getText())) timeTotal.setText(t);
+                        }
                     }
-                    long buf = player.getBufferedPercentage();
-                    seek.setSecondaryProgress((int) (buf * 10));
-                    // 剩余不到 90 秒：静默预载下一集开头，切过去不用等
+                    if (seek != null) {
+                        int sec = (int) (player.getBufferedPercentage() * 10);
+                        if (seek.getSecondaryProgress() != sec) seek.setSecondaryProgress(sec);
+                    }
                     if (durationMs > 0 && durationMs - pos < 90_000L && player.isPlaying()) {
                         preloadNext();
                     }
-                    if (++tick % 6 == 0 && player.isPlaying()) saveHistory();
+                    // 每 10 秒落一次播放进度：3 秒一写 SharedPreferences 纯属白耗电
+                    if (++tick % 10 == 0 && player.isPlaying()) saveHistory();
                 }
-                // 播放中 500ms 一次；暂停 / 缓冲时位置不变，降到 1s，省一半唤醒
-                boolean active = player != null && player.isPlaying();
-                ui.postDelayed(this, active ? 500L : 1000L);
+                // 统一 1 秒一刷：进度条步进 1 秒在视觉上无差，唤醒次数直接砍半
+                ui.postDelayed(this, 1000L);
             }
         });
     }
@@ -1784,14 +1260,77 @@ public class PlayerActivity extends AppCompatActivity {
         if (dur <= 0) return;
         if (pos < 3000) return;
         Store.get(this).recordHistory(videoId, dramaTitle, cover, ep, pos, dur, epCount);
-        // 登录态顺手把进度写进账号：POST /api/users/me/history
         Api.pushHistory(videoId, ep, epCount);
+    }
+
+    // ================================================================ 配置变化
+
+    @Override
+    public void onConfigurationChanged(@NonNull Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        buildUi();
+        restoreUiState();
+    }
+
+    private void restoreUiState() {
+        setEpTitle(ep);
+        if (!isLandscape() && epPill != null) epPill.setText(epPillText());
+        if (speedTop != null) {
+            speedTop.setText(isLandscape() ? fmtSpeed(speed) : " " + fmtSpeed(speed));
+        }
+        syncFavorite(true);
+        syncLike();
+        if (commentText != null && commentTotal > 0) commentText.setText(Ui.shortNum(commentTotal));
+        loadHeatComment();
+        videoView.post(this::applyVideoAspect);
+        scheduleHide();
+    }
+
+    // ================================================================ 生命周期
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        long nid = intent.getLongExtra(E_ID, videoId);
+        String nstream = intent.getStringExtra(E_STREAM);
+        int nep = intent.getIntExtra(E_EP, ep);
+        String ntitle = intent.getStringExtra(E_TITLE);
+        if (nid == videoId && nep == ep && nstream == null) return;
+        videoId = nid;
+        ep = nep;
+        if (ntitle != null) dramaTitle = ntitle;
+        if (nstream != null) streamUrl = nstream;
+        setEpTitle(ep);
+        if (epPill != null) epPill.setText(isLandscape() ? "选集" : epPillText());
+        refreshHotLine();
+        prepare();
     }
 
     @Override
     public void onBackPressed() {
-        if (sheetOpen) {
-            toggleSheet();
+        if (locked) {
+            toggleLock();
+            return;
+        }
+        if (isLandscape() && !moreOpen && !panelOpen && !downloadOpen) {
+            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+            return;
+        }
+        if (moreOpen) {
+            hideMore();
+            return;
+        }
+        if (panelOpen) {
+            closePanel();
+            return;
+        }
+        if (cleanMode) {
+            exitCleanMode();
+            return;
+        }
+        if (speedPop != null && speedPop.getVisibility() == View.VISIBLE) {
+            hideSpeedPop();
             return;
         }
         super.onBackPressed();
@@ -1801,16 +1340,13 @@ public class PlayerActivity extends AppCompatActivity {
     protected void onPause() {
         super.onPause();
         saveHistory();
-        if (player != null) player.pause();
+        if (player != null && !isInPictureInPictureMode()) player.pause();
     }
 
     @Override
     protected void onDestroy() {
         saveHistory();
         ui.removeCallbacksAndMessages(null);
-        recyclePending();
-        if (topGlass != null) topGlass.setBackdrop(null);
-        if (bottomGlass != null) bottomGlass.setBackdrop(null);
         if (speedAnim != null) speedAnim.cancel();
         if (player != null) {
             player.release();
@@ -1820,7 +1356,2498 @@ public class PlayerActivity extends AppCompatActivity {
             nextLoader.release();
             nextLoader = null;
         }
-        // mediaCache 是进程级单例（带文件锁），这里不释放，避免重建时抢不到锁
         super.onDestroy();
+    }
+
+    // ================================================================ 公共部件
+
+    private GradientDrawable topVeil() {
+        return new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xCC000000, 0x66000000, 0x00000000});
+    }
+
+    private GradientDrawable bottomVeil() {
+        return new GradientDrawable(GradientDrawable.Orientation.BOTTOM_TOP,
+                new int[]{0xF2000000, 0xCC000000, 0x33000000, 0x00000000});
+    }
+
+    private FrameLayout iconHit(int res, int sizeDp, Runnable click) {
+        FrameLayout wrap = new FrameLayout(this);
+        wrap.setClickable(true);
+        wrap.setOnClickListener(v -> click.run());
+        ImageView iv = new ImageView(this);
+        iv.setImageResource(res);
+        iv.setColorFilter(0xFFFFFFFF);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                Ui.dp(this, sizeDp), Ui.dp(this, sizeDp));
+        lp.gravity = Gravity.CENTER;
+        wrap.addView(iv, lp);
+        return wrap;
+    }
+
+    private FrameLayout iconHitDark(int res, int sizeDp, Runnable click) {
+        FrameLayout wrap = new FrameLayout(this);
+        wrap.setClickable(true);
+        wrap.setOnClickListener(v -> click.run());
+        ImageView iv = new ImageView(this);
+        iv.setImageResource(res);
+        iv.setColorFilter(Ui.darkGlass ? 0xFFFFFFFF : 0xFF23262B);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                Ui.dp(this, sizeDp), Ui.dp(this, sizeDp));
+        lp.gravity = Gravity.CENTER;
+        wrap.addView(iv, lp);
+        return wrap;
+    }
+
+    private LinearLayout barButton(int res, String label, Runnable click) {
+        LinearLayout box = Ui.row(this);
+        box.setGravity(Gravity.CENTER);
+        box.setClickable(true);
+        box.setOnClickListener(v -> click.run());
+        ImageView iv = new ImageView(this);
+        iv.setImageResource(res);
+        iv.setColorFilter(0xFFFFFFFF);
+        box.addView(iv, Ui.lp(Ui.dp(this, 20), Ui.dp(this, 20)));
+        if (label != null && !label.isEmpty()) {
+            box.addView(Ui.text(this, " " + label, 11.5f, 0xFFFFFFFF));
+        }
+        return box;
+    }
+
+    private FrameLayout buildCenter() {
+        FrameLayout wrap = new FrameLayout(this);
+        // 中心三角只作视觉提示，不消费触摸：单击/双击统一由 root 手势处理
+        wrap.setClickable(false);
+        centerBtn = new ImageView(this);
+        boolean playing = player != null && player.isPlaying();
+        centerBtn.setImageResource(playing ? R.drawable.ic_pause : R.drawable.ic_play);
+        centerBtn.setColorFilter(0xFFFFFFFF);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                Ui.dp(this, 54), Ui.dp(this, 54));
+        lp.gravity = Gravity.CENTER;
+        wrap.addView(centerBtn, lp);
+        // 播放中不显示中间按键（切横竖屏重建时也不会闪出来）
+        wrap.setVisibility(playing ? View.GONE : View.VISIBLE);
+        return wrap;
+    }
+
+    private SeekBar buildSeek() {
+        SeekBar sb = new SeekBar(this);
+        sb.setMax(1000);
+        sb.setSplitTrack(false);
+        int th = Math.max(2, Ui.dp(this, 1));
+        GradientDrawable track = Ui.round(0x40FFFFFF, Ui.dp(this, 1.5f));
+        GradientDrawable played = Ui.round(Ui.C_AMBER, Ui.dp(this, 1.5f));
+        android.graphics.drawable.ClipDrawable clip =
+                new android.graphics.drawable.ClipDrawable(played, Gravity.LEFT,
+                        android.graphics.drawable.ClipDrawable.HORIZONTAL);
+        android.graphics.drawable.LayerDrawable layers =
+                new android.graphics.drawable.LayerDrawable(
+                        new android.graphics.drawable.Drawable[]{track, clip});
+        layers.setId(0, android.R.id.background);
+        layers.setId(1, android.R.id.progress);
+        for (int i = 0; i < 2; i++) {
+            layers.setLayerHeight(i, th);
+            layers.setLayerGravity(i, Gravity.FILL_HORIZONTAL | Gravity.CENTER_VERTICAL);
+        }
+        sb.setProgressDrawable(layers);
+        GradientDrawable thumb = Ui.round(0xFFFFFFFF, Ui.dp(this, 5));
+        thumb.setSize(Ui.dp(this, 10), Ui.dp(this, 10));
+        sb.setThumb(thumb);
+        sb.setThumbOffset(0);
+        sb.setPadding(Ui.dp(this, 5), 0, Ui.dp(this, 5), 0);
+        sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
+                if (!fromUser || durationMs <= 0) return;
+                if (timeNow != null) timeNow.setText(Ui.hhmmss((long) durationMs * progress / 1000));
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar bar) {
+                dragging = true;
+                ui.removeCallbacks(hideTask);
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar bar) {
+                dragging = false;
+                if (durationMs > 0) player.seekTo((long) durationMs * bar.getProgress() / 1000);
+                scheduleHide();
+            }
+        });
+        return sb;
+    }
+
+    private void buildStatusTip() {
+        statusTip = Ui.text(this, "加载中…", 13f, 0xFFFFFFFF);
+        statusTip.setGravity(Gravity.CENTER);
+        statusTip.setBackgroundColor(0x66000000);
+        statusTip.setVisibility(View.GONE);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        if (videoHost != null) videoHost.addView(statusTip, lp);
+        else root.addView(statusTip, lp);
+        boostTip = Ui.text(this, "", 13f, 0xFFFFFFFF);
+        boostTip.setGravity(Gravity.CENTER);
+        boostTip.setPadding(Ui.dp(this, 14), Ui.dp(this, 8), Ui.dp(this, 14), Ui.dp(this, 8));
+        boostTip.setBackground(Ui.round(0x99000000, Ui.dp(this, 16)));
+        boostTip.setVisibility(View.GONE);
+        FrameLayout.LayoutParams btp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        if (isLandscape()) {
+            // 横屏：与顶栏同一行，贴在系统状态栏下方
+            btp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+            btp.topMargin = (insetTopStable > 0 ? insetTopStable : insetTop) + Ui.dp(this, 12);
+        } else {
+            btp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+            btp.topMargin = Ui.dp(this, 120);
+        }
+        root.addView(boostTip, btp);
+        boostTip.bringToFront();
+    }
+
+    // ---------------------------------------------------------------- 竖屏
+
+    private void buildPortrait() {
+        page = new FrameLayout(this);
+        root.addView(page, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        stage = new FrameLayout(this);
+        page.addView(stage, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        videoHost = new FrameLayout(this);
+        videoHost.setBackgroundColor(0xFF000000);
+        stage.addView(videoHost, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        videoHost.addView(videoView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER));
+
+        centerWrap = buildCenter();
+        FrameLayout.LayoutParams cwp = new FrameLayout.LayoutParams(
+                Ui.dp(this, 56), Ui.dp(this, 56));
+        cwp.gravity = Gravity.CENTER;
+        videoHost.addView(centerWrap, cwp);
+
+        // 上下滑切集用的预览层：拖到一半就能看到下一集/上一集的画面
+        page.setClipChildren(false);
+        stage.setClipChildren(false);
+        cardNext = buildSwipeCard();
+        cardNext.setVisibility(View.INVISIBLE);
+        cardPrev = buildSwipeCard();
+        cardPrev.setVisibility(View.INVISIBLE);
+        page.addView(cardNext, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        page.addView(cardPrev, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // ① 顶栏
+        topBar = Ui.row(this);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+        topBar.setBackground(topVeil());
+        topBar.setPadding(Ui.dp(this, 8), 0, Ui.dp(this, 8), 0);
+        FrameLayout.LayoutParams tlp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 46));
+        tlp.gravity = Gravity.TOP;
+        page.addView(topBar, tlp);
+
+        topBar.addView(iconHit(R.drawable.ic_back, 22, () -> {
+            saveHistory();
+            finish();
+        }), Ui.lp(Ui.dp(this, 40), Ui.dp(this, 40)));
+
+        epLabel = Ui.bold(this, "第 " + ep + " 集", 15f, 0xFFFFFFFF);
+        epLabel.setSingleLine(true);
+        LinearLayout.LayoutParams elp = Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
+        elp.weight = 1f;
+        elp.leftMargin = Ui.dp(this, 2);
+        topBar.addView(epLabel, elp);
+
+        speedTop = Ui.text(this, " " + fmtSpeed(speed), 13f, 0xFFFFFFFF);
+        speedTop.setGravity(Gravity.CENTER_VERTICAL);
+        speedTop.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_clock, 0, 0, 0);
+        speedTop.setCompoundDrawablePadding(Ui.dp(this, 5));
+        speedTop.setPadding(Ui.dp(this, 6), 0, Ui.dp(this, 6), 0);
+        speedTop.setOnClickListener(v -> toggleSpeedPop());
+        topBar.addView(speedTop, Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 40)));
+
+        LinearLayout.LayoutParams mlp = Ui.lp(Ui.dp(this, 40), Ui.dp(this, 40));
+        mlp.leftMargin = Ui.dp(this, 2);
+        topBar.addView(iconHit(R.drawable.ic_more, 22, this::toggleMore), mlp);
+
+        // ② 右侧竖排
+        sideCol = Ui.col(this);
+        sideCol.setGravity(Gravity.CENTER_HORIZONTAL);
+        FrameLayout.LayoutParams slp = new FrameLayout.LayoutParams(
+                Ui.dp(this, 78), ViewGroup.LayoutParams.WRAP_CONTENT);
+        slp.gravity = Gravity.END | Gravity.BOTTOM;
+        stage.addView(sideCol, slp);
+
+        favIcon = new ImageView(this);
+        favText = new TextView(this);
+        sideCol.addView(sideAction(favIcon, favText, R.drawable.ic_star, "收藏",
+                this::toggleFavorite));
+
+        ImageView commentIcon = new ImageView(this);
+        commentText = new TextView(this);
+        sideCol.addView(sideAction(commentIcon, commentText, R.drawable.ic_comment_filled,
+                "评论", this::openComments));
+
+        likeIcon = new ImageView(this);
+        likeText = new TextView(this);
+        sideCol.addView(sideAction(likeIcon, likeText, R.drawable.ic_heart, "点赞",
+                this::toggleLike));
+
+        ImageView shareIcon = new ImageView(this);
+        TextView shareText = new TextView(this);
+        sideCol.addView(sideAction(shareIcon, shareText, R.drawable.ic_share_arrow, "分享",
+                this::systemShare));
+
+        // ③ 底部信息 + 控制
+        bottomBar = Ui.col(this);
+        bottomBar.setBackground(bottomVeil());
+        bottomBar.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 10), Ui.dp(this, 10));
+        FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        blp.gravity = Gravity.BOTTOM;
+        stage.addView(bottomBar, blp);
+        bottomBar.addOnLayoutChangeListener((v, l, t, r, bt, ol, ot, or2, obt) -> {
+            if (bt - t != obt - ot) {
+                positionSideCol();
+                layoutPortraitVideo();
+            }
+        });
+
+        fullRow = Ui.row(this);
+        fullRow.setGravity(Gravity.CENTER);
+        fullRow.setVisibility(View.GONE);
+        LinearLayout.LayoutParams flp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        flp.bottomMargin = Ui.dp(this, 8);
+        FrameLayout.LayoutParams frp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        frp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+        // 挂到 stage 上：上下滑切集时跟着整页一起走
+        stage.addView(fullRow, frp);
+
+        TextView fullBtn = Ui.text(this, "⛶  全屏观看", 12f, 0xFFFFFFFF);
+        fullBtn.setGravity(Gravity.CENTER);
+        fullBtn.setPadding(Ui.dp(this, 12), Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 6));
+        fullBtn.setBackground(Ui.round(0x66000000, Ui.dp(this, 14)));
+        fullBtn.setOnClickListener(v -> setRequestedOrientation(
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE));
+        fullRow.addView(fullBtn);
+
+        LinearLayout titleRow = Ui.row(this);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+        titleRow.setClickable(true);
+        titleRow.setOnClickListener(v -> openDramaDetail());
+        bottomBar.addView(titleRow, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        titleLine = Ui.bold(this, dramaTitle == null || dramaTitle.isEmpty()
+                ? "未命名" : dramaTitle, 17f, 0xFFFFFFFF);
+        titleLine.setSingleLine(true);
+        titleLine.setEllipsize(TextUtils.TruncateAt.END);
+        titleLine.setMaxWidth(Math.max(Ui.dp(this, 120),
+                getResources().getDisplayMetrics().widthPixels - Ui.dp(this, 108)));
+        LinearLayout.LayoutParams ttlp = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        titleRow.addView(titleLine, ttlp);
+        TextView titleArrow = Ui.text(this, "›", 17f, 0xB3FFFFFF);
+        LinearLayout.LayoutParams apl = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        apl.leftMargin = Ui.dp(this, 5);
+        titleRow.addView(titleArrow, apl);
+
+
+        LinearLayout hotRow = Ui.row(this);
+        hotRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams hrp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        hrp.topMargin = Ui.dp(this, 6);
+        bottomBar.addView(hotRow, hrp);
+
+        hotLine = Ui.text(this, "", 12.5f, 0xE6FFFFFF);
+        hotLine.setSingleLine(true);
+        hotLine.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams hlp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        hotRow.addView(hotLine, hlp);
+
+
+        seek = buildSeek();
+        LinearLayout.LayoutParams skp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                Ui.dp(this, 20));
+        skp.topMargin = Ui.dp(this, 6);
+        bottomBar.addView(seek, skp);
+
+        LinearLayout barRow = Ui.row(this);
+        barRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams brp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                Ui.dp(this, 42));
+        brp.topMargin = Ui.dp(this, 6);
+        bottomBar.addView(barRow, brp);
+
+        LinearLayout pillBox = Ui.row(this);
+        pillBox.setGravity(Gravity.CENTER_VERTICAL);
+        pillBox.setBackground(Ui.round(0xE62A2A2A, Ui.dp(this, 10)));
+        pillBox.setClickable(true);
+        pillBox.setOnClickListener(v -> openEpisodes());
+        LinearLayout.LayoutParams plp = Ui.lp(0, Ui.dp(this, 42));
+        plp.weight = 1f;
+        plp.rightMargin = Ui.dp(this, 10);
+        barRow.addView(pillBox, plp);
+
+        epPill = Ui.text(this, epPillText(), 12.5f, 0xFFFFFFFF);
+        epPill.setSingleLine(true);
+        epPill.setEllipsize(TextUtils.TruncateAt.END);
+        epPill.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+        epPill.setPadding(Ui.dp(this, 14), 0, 0, 0);
+        LinearLayout.LayoutParams epp = Ui.lp(0, ViewGroup.LayoutParams.MATCH_PARENT);
+        epp.weight = 1f;
+        pillBox.addView(epPill, epp);
+        ImageView caret = new ImageView(this);
+        caret.setImageResource(R.drawable.ic_chevron_up);
+        caret.setColorFilter(0xE6FFFFFF);
+        pillBox.addView(caret, Ui.lp(Ui.dp(this, 34), Ui.dp(this, 18)));
+
+        barRow.addView(barButton(R.drawable.ic_clean, "", this::toggleClean),
+                Ui.lp(Ui.dp(this, 42), Ui.dp(this, 42)));
+
+        timeNow = Ui.text(this, "00:00", 10f, 0x99FFFFFF);
+        timeTotal = Ui.text(this, "00:00", 10f, 0x99FFFFFF);
+        timeNow.setVisibility(View.GONE);
+        timeTotal.setVisibility(View.GONE);
+        barRow.addView(timeNow);
+        barRow.addView(timeTotal);
+    }
+
+    private LinearLayout sideAction(ImageView icon, TextView label, int res, String text,
+                                    Runnable click) {
+        LinearLayout box = Ui.col(this);
+        box.setGravity(Gravity.CENTER_HORIZONTAL);
+        box.setClickable(true);
+        box.setOnClickListener(v -> click.run());
+        if (icon != null) {
+            icon.setImageResource(res);
+            icon.setColorFilter(0xFFFFFFFF);
+            box.addView(icon, Ui.lp(Ui.dp(this, 40), Ui.dp(this, 40)));
+        }
+        label.setText(text);
+        label.setTextSize(12f);
+        label.setTextColor(0xFFFFFFFF);
+        label.setGravity(Gravity.CENTER);
+        label.setSingleLine(true);
+        LinearLayout.LayoutParams lp = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = Ui.dp(this, 4);
+        box.addView(label, lp);
+        LinearLayout.LayoutParams boxLp = Ui.lp(Ui.dp(this, 76),
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        boxLp.topMargin = Ui.dp(this, 14);
+        box.setLayoutParams(boxLp);
+        return box;
+    }
+
+    private void positionSideCol() {
+        if (sideCol == null || bottomBar == null) return;
+        if (!(sideCol.getLayoutParams() instanceof FrameLayout.LayoutParams)) return;
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) sideCol.getLayoutParams();
+        // 参考红果：分享图标底边就压在进度条上沿
+        int target = Ui.dp(this, 88) + insetBottom;
+        if (lp.bottomMargin != target) {
+            lp.bottomMargin = target;
+            sideCol.setLayoutParams(lp);
+        }
+        // 「全屏观看」按收藏项真实位置对齐，并且永远跟着 stage 一起滑
+        if (fullRow != null && sideCol != null) {
+            root.post(() -> alignFullRowToFav());
+        }
+    }
+
+    /** 「全屏观看」与右侧竖排的「收藏」项水平对齐 */
+    private void alignFullRowToFav() {
+        if (fullRow == null || sideCol == null || sideCol.getChildCount() == 0) return;
+        View fav = sideCol.getChildAt(0);
+        if (fav.getHeight() <= 0 || fullRow.getHeight() <= 0) return;
+        fullRow.setTranslationY(0f);
+        int[] a = new int[2];
+        int[] b = new int[2];
+        fav.getLocationInWindow(a);
+        fullRow.getLocationInWindow(b);
+        float dy = (a[1] + fav.getHeight() / 2f) - (b[1] + fullRow.getHeight() / 2f);
+        if (Math.abs(dy) > 1f) fullRow.setTranslationY(dy);
+    }
+
+    // ---------------------------------------------------------------- 横屏
+
+    private void buildLandscape() {
+        root.setClipChildren(false);
+        stage = new FrameLayout(this);
+        root.addView(stage, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        stage.setClipChildren(false);
+
+        cardNext = buildSwipeCard();
+        cardNext.setVisibility(View.INVISIBLE);
+        cardPrev = buildSwipeCard();
+        cardPrev.setVisibility(View.INVISIBLE);
+        root.addView(cardNext, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        root.addView(cardPrev, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        videoHost = new FrameLayout(this);
+        videoHost.setBackgroundColor(0xFF000000);
+        stage.addView(videoHost, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        videoHost.addView(videoView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // 中央播放键：白色实心三角，无底
+        centerWrap = buildCenter();
+        FrameLayout.LayoutParams cwp = new FrameLayout.LayoutParams(
+                Ui.dp(this, 76), Ui.dp(this, 76));
+        cwp.gravity = Gravity.CENTER;
+        videoHost.addView(centerWrap, cwp);
+
+        // 顶栏：‹ 剧名 第 N 集 … 分享 ⋮
+        topBar = Ui.row(this);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+        topBar.setPadding(Ui.dp(this, 10), 0, Ui.dp(this, 10), 0);
+        topBar.setBackground(topVeil());
+        FrameLayout.LayoutParams tlp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 48));
+        tlp.gravity = Gravity.TOP;
+        root.addView(topBar, tlp);
+
+        topBar.addView(iconHit(R.drawable.ic_back, 22, () -> {
+            saveHistory();
+            finish();
+        }), Ui.lp(Ui.dp(this, 40), Ui.dp(this, 40)));
+
+        epLabel = Ui.bold(this, landscapeTitle(), 14f, 0xFFFFFFFF);
+        epLabel.setSingleLine(true);
+        epLabel.setEllipsize(TextUtils.TruncateAt.END);
+        epLabel.setClickable(true);
+        epLabel.setOnClickListener(v -> openDramaDetail());
+        // 顶栏空白处也算「标题区」，点哪都能弹详情
+        topBar.setClickable(true);
+        topBar.setOnClickListener(v -> openDramaDetail());
+        LinearLayout.LayoutParams elp = Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
+        elp.weight = 1f;
+        elp.leftMargin = Ui.dp(this, 4);
+        topBar.addView(epLabel, elp);
+
+        topBar.addView(iconHit(R.drawable.ic_share_arrow, 20, this::systemShare),
+                Ui.lp(Ui.dp(this, 40), Ui.dp(this, 40)));
+        LinearLayout.LayoutParams mlp = Ui.lp(Ui.dp(this, 40), Ui.dp(this, 40));
+        mlp.leftMargin = Ui.dp(this, 2);
+        topBar.addView(iconHit(R.drawable.ic_more, 22, this::toggleMore), mlp);
+
+        // 底部：操作行 + 细进度条
+        bottomBar = Ui.col(this);
+        bottomBar.setBackground(bottomVeil());
+        bottomBar.setPadding(Ui.dp(this, 16), Ui.dp(this, 4), Ui.dp(this, 12), Ui.dp(this, 4));
+        FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        blp.gravity = Gravity.BOTTOM;
+        stage.addView(bottomBar, blp);
+
+        LinearLayout tools = Ui.row(this);
+        tools.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams trp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                Ui.dp(this, 34));
+        bottomBar.addView(tools, trp);
+
+        likeIcon = new ImageView(this);
+        likeText = new TextView(this);
+        tools.addView(landTool(likeIcon, likeText, R.drawable.ic_heart, "点赞",
+                this::toggleLike), landLp(0));
+        ImageView commentIcon = new ImageView(this);
+        commentText = new TextView(this);
+        tools.addView(landTool(commentIcon, commentText, R.drawable.ic_comment_filled, "评论",
+                this::openComments), landLp(18));
+        favIcon = new ImageView(this);
+        favText = new TextView(this);
+        tools.addView(landTool(favIcon, favText, R.drawable.ic_star, "收藏",
+                this::toggleFavorite), landLp(18));
+
+        View fillView = new View(this);
+        LinearLayout.LayoutParams fillLp = Ui.lp(0, 1);
+        fillLp.weight = 1f;
+        tools.addView(fillView, fillLp);
+
+        speedTop = Ui.text(this, fmtSpeed(speed), 12.5f, 0xFFFFFFFF);
+        speedTop.setGravity(Gravity.CENTER);
+        speedTop.setPadding(Ui.dp(this, 6), 0, Ui.dp(this, 6), 0);
+        speedTop.setOnClickListener(v -> toggleSpeedPop());
+        tools.addView(speedTop, Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 32)));
+
+        epPill = Ui.text(this, "选集", 12.5f, 0xFFFFFFFF);
+        epPill.setGravity(Gravity.CENTER);
+        epPill.setPadding(Ui.dp(this, 10), 0, Ui.dp(this, 2), 0);
+        epPill.setOnClickListener(v -> openEpisodes());
+        LinearLayout.LayoutParams elp2 = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
+                Ui.dp(this, 32));
+        elp2.leftMargin = Ui.dp(this, 10);
+        tools.addView(epPill, elp2);
+
+        seek = buildSeek();
+        LinearLayout.LayoutParams skp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                Ui.dp(this, 18));
+        bottomBar.addView(seek, skp);
+
+        timeNow = Ui.text(this, "00:00", 1f, 0x00000000);
+        timeTotal = Ui.text(this, "00:00", 1f, 0x00000000);
+        bottomBar.addView(timeNow);
+        bottomBar.addView(timeTotal);
+
+        // 右侧中间的锁定按钮
+        lockBtn = new FrameLayout(this);
+        lockBtn.setClickable(true);
+        lockBtn.setOnClickListener(v -> toggleLock());
+        lockIcon = new ImageView(this);
+        lockIcon.setImageResource(R.drawable.ic_lock_open);
+        lockIcon.setColorFilter(0xCCFFFFFF);
+        FrameLayout.LayoutParams llp = new FrameLayout.LayoutParams(
+                Ui.dp(this, 24), Ui.dp(this, 24));
+        llp.gravity = Gravity.CENTER;
+        lockBtn.addView(lockIcon, llp);
+        FrameLayout.LayoutParams klp = new FrameLayout.LayoutParams(
+                Ui.dp(this, 44), Ui.dp(this, 44));
+        klp.gravity = Gravity.END | Gravity.CENTER_VERTICAL;
+        klp.rightMargin = Ui.dp(this, 8) + insetRight;
+        root.addView(lockBtn, klp);
+    }
+
+    /** 锁定态点屏幕：只把锁按钮亮出来，几秒后自动收回 */
+    private void showLockOnly() {
+        if (lockBtn == null) return;
+        lockBtn.setVisibility(View.VISIBLE);
+        lockBtn.animate().alpha(0.9f).setDuration(120).start();
+        ui.removeCallbacks(hideTask);
+        ui.postDelayed(hideTask, 2600L);
+    }
+
+    /** 锁定：只留锁按钮，其它 UI 全隐，滑动手势与进度拖动全部失效 */
+    private void toggleLock() {
+        locked = !locked;
+        if (lockIcon != null) {
+            lockIcon.setImageResource(locked ? R.drawable.ic_lock : R.drawable.ic_lock_open);
+        }
+        if (locked) {
+            controlsVisible = false;
+            ui.removeCallbacks(hideTask);
+            hideSpeedPop();
+            setControlsAlpha(0f, 180);
+            showLockOnly();
+            lockGuardUntil = SystemClock.uptimeMillis() + 400L;
+        } else {
+            controlsVisible = true;
+            ui.removeCallbacks(hideTask);
+            setControlsAlpha(1f, 160);
+            scheduleHide();
+            lockGuardUntil = SystemClock.uptimeMillis() + 400L;
+        }
+        vibrate();
+    }
+
+
+    private String landscapeTitle() {
+        if (dramaTitle == null || dramaTitle.isEmpty()) return "第 " + ep + " 集";
+        return dramaTitle + "  第 " + ep + " 集";
+    }
+
+    private LinearLayout landTool(ImageView icon, TextView label, int res, String text,
+                                  Runnable click) {
+        LinearLayout box = Ui.row(this);
+        box.setGravity(Gravity.CENTER_VERTICAL);
+        box.setClickable(true);
+        box.setOnClickListener(v -> click.run());
+        icon.setImageResource(res);
+        icon.setColorFilter(0xFFFFFFFF);
+        box.addView(icon, Ui.lp(Ui.dp(this, 20), Ui.dp(this, 20)));
+        label.setText(text);
+        label.setTextSize(11.5f);
+        label.setTextColor(0xFFFFFFFF);
+        LinearLayout.LayoutParams lp = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.leftMargin = Ui.dp(this, 5);
+        box.addView(label, lp);
+        return box;
+    }
+
+    private LinearLayout.LayoutParams landLp(int leftDp) {
+        LinearLayout.LayoutParams lp = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
+                Ui.dp(this, 32));
+        lp.leftMargin = Ui.dp(this, leftDp);
+        return lp;
+    }
+
+    // ================================================================ 倍速
+
+    private String fmtSpeed(float v) {
+        if (Math.abs(v - 1f) < 0.01f) return "1.0x";
+        if (Math.abs(v - Math.round(v)) < 0.01f) return ((int) Math.round(v)) + "x";
+        return v + "x";
+    }
+
+    private void applySpeed(float v) {
+        speed = v;
+        if (player != null && !boosting) player.setPlaybackSpeed(v);
+        if (speedTop != null) speedTop.setText(isLandscape() ? fmtSpeed(v) : " " + fmtSpeed(v));
+    }
+
+    private void buildSpeedPop() {
+        speedPop = Ui.col(this);
+        speedPop.setBackground(Ui.round(0xE61C1C1E, Ui.dp(this, 10)));
+        speedPop.setPadding(Ui.dp(this, 4), Ui.dp(this, 6), Ui.dp(this, 4), Ui.dp(this, 6));
+        speedPop.setVisibility(View.GONE);
+        for (final float v : SPEEDS) {
+            TextView row = Ui.text(this, fmtSpeed(v), 13f, 0xFFFFFFFF);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(Ui.dp(this, 14), 0, Ui.dp(this, 14), 0);
+            row.setOnClickListener(t -> {
+                hideSpeedPop();
+                applySpeed(v);
+                refreshSpeedPop();
+            });
+            speedPop.addView(row, Ui.lp(Ui.dp(this, 84), Ui.dp(this, 40)));
+        }
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                Ui.dp(this, 92), ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.TOP | Gravity.END;
+        lp.topMargin = Ui.dp(this, 96);
+        lp.rightMargin = Ui.dp(this, 10);
+        root.addView(speedPop, lp);
+        speedPop.bringToFront();
+    }
+
+    /** 打开前/切换后按当前倍速重刷高亮 */
+    private void refreshSpeedPop() {
+        if (speedPop == null) return;
+        for (int i = 0; i < speedPop.getChildCount() && i < SPEEDS.length; i++) {
+            View v = speedPop.getChildAt(i);
+            if (!(v instanceof TextView)) continue;
+            boolean on = Math.abs(SPEEDS[i] - speed) < 0.01f;
+            ((TextView) v).setTextColor(on ? Ui.C_AMBER : 0xFFFFFFFF);
+        }
+        if (speedTop != null) {
+            speedTop.setText(isLandscape() ? fmtSpeed(speed) : " " + fmtSpeed(speed));
+        }
+    }
+
+    private void toggleSpeedPop() {
+        if (speedPop == null) return;
+        boolean show = speedPop.getVisibility() != View.VISIBLE;
+        if (show) {
+            refreshSpeedPop();
+            FrameLayout.LayoutParams lp =
+                    (FrameLayout.LayoutParams) speedPop.getLayoutParams();
+            // 贴在顶栏下方，不再压住倍速按钮
+            lp.topMargin = insetTop + Ui.dp(this, 48);
+            speedPop.setLayoutParams(lp);
+            speedPop.setVisibility(View.VISIBLE);
+            speedPop.bringToFront();
+        } else {
+            speedPop.setVisibility(View.GONE);
+        }
+    }
+
+    private void hideSpeedPop() {
+        if (speedPop != null) speedPop.setVisibility(View.GONE);
+    }
+
+    // ================================================================ 长按倍速加速
+
+    private int lockThresholdPx(MotionEvent e) {
+        return Ui.dp(this, LOCK_DP);
+    }
+
+    private final Runnable longPressTask = new Runnable() {
+        @Override
+        public void run() {
+            if (fingerMoved || player == null) return;
+            startBoost();
+        }
+    };
+
+    private void startBoost() {
+        if (player == null) return;
+        boosting = true;
+        player.setPlaybackSpeed(boostSpeed);
+        vibrate();
+        flashTip(fmtSpeed(boostSpeed) + " 播放中 · 上滑锁定", 10_000L);
+    }
+
+    private void stopBoost() {
+        boosting = false;
+        if (player != null) player.setPlaybackSpeed(speed);
+        hideTipNow();
+    }
+
+    private void lockBoost() {
+        boostLocked = true;
+        if (player != null) player.setPlaybackSpeed(boostSpeed);
+        vibrate();
+        flashTip("已锁定 " + fmtSpeed(boostSpeed) + " · 下滑恢复", 1200);
+    }
+
+    private void unlockBoost() {
+        boostLocked = false;
+        boosting = false;
+        swipeBlocked = true;   // 恢复倍速的这一下不要顺带滑到上一集
+        if (player != null) player.setPlaybackSpeed(speed);
+        vibrate();
+        flashTip("已恢复 " + fmtSpeed(speed), 1000);
+    }
+
+    private void jumpBy(long deltaMs, String tip) {
+        if (player == null) return;
+        long dur = Math.max(durationMs, player.getDuration());
+        long target = Math.max(0, Math.min(dur > 0 ? dur : Long.MAX_VALUE,
+                player.getCurrentPosition() + deltaMs));
+        player.seekTo(target);
+        flashTip(tip + "  " + Ui.hhmmss(target), 1100);
+    }
+
+    private void vibrate() {
+        try {
+            root.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    // ================================================================ 显隐 / 清屏
+
+    private final Runnable hideTask = new Runnable() {
+        @Override
+        public void run() {
+            if (panelOpen || moreOpen || downloadOpen) return;
+            if (locked) {
+                // 锁定态：几秒后把锁按钮也收掉，点画面再出来
+                if (lockBtn != null) {
+                    lockBtn.animate().alpha(0f).setDuration(200)
+                            .withEndAction(() -> {
+                                if (lockBtn != null) lockBtn.setVisibility(View.INVISIBLE);
+                            }).start();
+                }
+                return;
+            }
+            if (!controlsVisible) return;
+            controlsVisible = false;
+            setControlsAlpha(0f, 200);
+        }
+    };
+
+    private void scheduleHide() {
+        ui.removeCallbacks(hideTask);
+        if (isLandscape()) ui.postDelayed(hideTask, 4000);
+    }
+
+    /** 横屏：状态栏（网络/时间/电量）只在播放器控件可见时出现 */
+    private void setLandscapeStatusBar(boolean visible) {
+        if (!isLandscape()) return;
+        WindowInsetsControllerCompat ctl =
+                WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+        ctl.setSystemBarsBehavior(
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        if (visible) {
+            ctl.show(WindowInsetsCompat.Type.statusBars());
+        } else {
+            ctl.hide(WindowInsetsCompat.Type.statusBars());
+        }
+    }
+
+    private void setControlsAlpha(float alpha, int ms) {
+        setLandscapeStatusBar(alpha > 0f);
+        if (centerWrap != null && player != null) {
+            boolean show = alpha > 0f && !player.isPlaying();
+            centerWrap.setVisibility(show ? View.VISIBLE : View.GONE);
+        }
+        if (locked && centerWrap != null) centerWrap.setVisibility(View.GONE);
+        if (lockBtn != null) {
+            final float lockTarget = alpha > 0f ? (locked ? 0.9f : 1f) : 0f;
+            if (lockTarget > 0f) lockBtn.setVisibility(View.VISIBLE);
+            lockBtn.animate().alpha(lockTarget).setDuration(ms)
+                    .withEndAction(() -> {
+                        if (lockBtn != null && lockTarget <= 0f) {
+                            lockBtn.setVisibility(View.INVISIBLE);
+                        }
+                    }).start();
+        }
+        List<View> targets = new ArrayList<>();
+        if (topBar != null) targets.add(topBar);
+        if (bottomBar != null) targets.add(bottomBar);
+        if (sideCol != null) targets.add(sideCol);
+        for (View v : targets) {
+            v.animate().alpha(alpha).setDuration(ms).withEndAction(() -> {
+                // 隐藏必须 INVISIBLE：透明的 View 仍然吃点击，单击就再也唤不回控件
+                v.setVisibility(alpha > 0f ? View.VISIBLE : View.INVISIBLE);
+            }).start();
+        }
+    }
+
+    private void toggleControls() {
+        controlsVisible = !controlsVisible;
+        setControlsAlpha(controlsVisible ? 1f : 0f, 180);
+        if (controlsVisible) scheduleHide();
+    }
+
+    private void enterCleanMode() {
+        cleanMode = true;
+        flashTip("清屏模式 · 点画面恢复", 1600);
+        ui.removeCallbacks(hideTask);
+        setControlsAlpha(0f, 200);
+    }
+
+    private void exitCleanMode() {
+        cleanMode = false;
+        controlsVisible = true;
+        setControlsAlpha(1f, 200);
+        scheduleHide();
+    }
+
+    private void toggleClean() {
+        if (cleanMode) exitCleanMode();
+        else enterCleanMode();
+    }
+
+    private void openDetail() {
+        if (videoId <= 0) {
+            openComments();
+            return;
+        }
+        saveHistory();
+        DetailActivity.open(this, videoId, ep);
+    }
+
+    // ================================================================ 收藏 / 点赞 / 热评
+
+    private void syncFavorite(boolean animate) {
+        boolean on = favorite;
+        if (favIcon != null) {
+            favIcon.setImageResource(R.drawable.ic_star);
+            favIcon.setColorFilter(on ? Ui.C_AMBER : 0xFFFFFFFF);
+        }
+        if (favText != null) favText.setText(on ? "已收藏" : "收藏");
+    }
+
+    private void syncLike() {
+        if (likeIcon != null) {
+            likeIcon.setImageResource(R.drawable.ic_heart);
+            likeIcon.setColorFilter(liked ? 0xFFFF4D6A : 0xFFFFFFFF);
+        }
+        if (likeText != null) likeText.setText(liked ? "已赞" : "点赞");
+    }
+
+    private void toggleFavorite() {
+        if (videoId <= 0) {
+            flashTip("正文视频不能收藏", 1200);
+            return;
+        }
+        Models.Video v = new Models.Video();
+        v.id = videoId;
+        v.title = dramaTitle == null ? "" : dramaTitle;
+        v.cover = cover == null ? "" : cover;
+        v.epCount = epCount;
+        v.finished = dramaFinished;
+        favorite = Store.get(this).toggleFavorite(v);
+        syncFavorite(true);
+        flashTip(favorite ? "已加入收藏" : "已取消收藏", 1200);
+    }
+
+    private void toggleLike() {
+        if (videoId <= 0) {
+            flashTip("正文视频不能点赞", 1200);
+            return;
+        }
+        liked = Store.get(this).toggleLike(Store.videoLikeKind(videoId), videoId);
+        syncLike();
+        vibrate();
+        flashTip(liked ? "已点赞" : "已取消点赞", 1000);
+    }
+
+    private void loadHeatComment() {
+        if (videoId <= 0 || !streamUrl.isEmpty()) {
+            refreshHotLine();
+            return;
+        }
+        Api.comments(videoId, ep, 1, new Api.Cb<List<Models.Comment>>() {
+            @Override
+            public void ok(List<Models.Comment> list) {
+                commentTotal = list == null ? 0 : list.size();
+                if (commentText != null) {
+                    commentText.setText(commentTotal > 0 ? Ui.shortNum(commentTotal) : "评论");
+                }
+                String best = "";
+                int bestLike = -1;
+                if (list != null) {
+                    for (Models.Comment c : list) {
+                        if (c.content == null) continue;
+                        String t = c.content.trim();
+                        if (t.isEmpty() || Models.isBotNickname(c.nickname)) continue;
+                        if (c.likeCount > bestLike) {
+                            bestLike = c.likeCount;
+                            best = t;
+                        }
+                    }
+                }
+                hotCommentText = best;
+                refreshHotLine();
+            }
+
+            @Override
+            public void err(String msg) {
+                refreshHotLine();
+            }
+        });
+    }
+
+    private void refreshHotLine() {
+        if (hotLine == null) return;
+        boolean useHot = rotHot && hotCommentText != null && !hotCommentText.isEmpty();
+        if (!useHot && (synopsisText == null || synopsisText.isEmpty())
+                && hotCommentText != null && !hotCommentText.isEmpty()) {
+            useHot = true;
+        }
+        String head;
+        String body;
+        if (useHot) {
+            head = "热评：";
+            body = hotCommentText;
+        } else {
+            head = "第 " + ep + " 集 | ";
+            body = synopsisText == null ? "" : synopsisText;
+        }
+        body = body.replace('\n', ' ').trim();
+        String cut = body.length() > 10 ? body.substring(0, 10) + "…" : body;
+        String text = cut.isEmpty() ? "暂无简介" : head + cut;
+        hotLine.setText(text + "  展开");
+        hotLine.setTextColor(0xE6FFFFFF);
+        hotLine.setOnClickListener(v -> openComments());
+    }
+
+    private final Runnable rotTask = new Runnable() {
+        @Override
+        public void run() {
+            rotHot = !rotHot;
+            refreshHotLine();
+            ui.postDelayed(this, 60_000L);
+        }
+    };
+
+    // ================================================================ 分享
+
+    private void systemShare() {
+        String url = videoId > 0
+                ? "https://huangguoai.com/videos/" + videoId
+                : (streamUrl.isEmpty() ? "" : streamUrl);
+        Intent send = new Intent(Intent.ACTION_SEND);
+        send.setType("text/plain");
+        send.putExtra(Intent.EXTRA_TEXT,
+                (dramaTitle == null || dramaTitle.isEmpty() ? "黄果短剧" : dramaTitle)
+                        + (url.isEmpty() ? "" : "\n" + url));
+        startActivity(Intent.createChooser(send, "分享到"));
+    }
+
+    private void shareTo(String pkg, String label) {
+        try {
+            Intent send = new Intent(Intent.ACTION_SEND);
+            send.setType("text/plain");
+            send.setPackage(pkg);
+            send.putExtra(Intent.EXTRA_TEXT, "https://huangguoai.com/videos/" + videoId);
+            startActivity(send);
+        } catch (Throwable t) {
+            flashTip("没有安装 " + label, 1200);
+        }
+    }
+
+    private void copyLink() {
+        String url = videoId > 0 ? "https://huangguoai.com/videos/" + videoId : streamUrl;
+        if (url == null || url.isEmpty()) {
+            flashTip("没有可复制的链接", 1000);
+            return;
+        }
+        Ui.copy(this, url, "链接已复制");
+    }
+
+    // ================================================================ 更多面板
+
+    private void buildMoreSheet() {
+        moreLayer = new FrameLayout(this);
+        moreLayer.setBackgroundColor(0x99000000);
+        moreLayer.setVisibility(View.GONE);
+        moreLayer.setOnClickListener(v -> hideMore());
+        root.addView(moreLayer, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        FrameLayout holder = new FrameLayout(this);
+        holder.setBackground(Ui.round(Ui.darkGlass ? 0xFF1B1B1D : 0xFFFFFFFF, Ui.dp(this, 18)));
+        holder.setClickable(true);
+        int h = (int) (getResources().getDisplayMetrics().heightPixels * 0.62f);
+        FrameLayout.LayoutParams hlp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, h);
+        hlp.gravity = Gravity.BOTTOM;
+        moreLayer.addView(holder, hlp);
+
+        LinearLayout box = Ui.col(this);
+        box.setPadding(Ui.dp(this, 14), Ui.dp(this, 10), Ui.dp(this, 14), Ui.dp(this, 14));
+        holder.addView(box, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        LinearLayout head = Ui.row(this);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        box.addView(head, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 40)));
+        TextView title = Ui.bold(this, "更多", 15f,
+                Ui.darkGlass ? 0xFFFFFFFF : 0xFF23262B);
+        LinearLayout.LayoutParams tlp = Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tlp.weight = 1f;
+        head.addView(title, tlp);
+        head.addView(iconHitDark(R.drawable.ic_close, 18, this::hideMore),
+                Ui.lp(Ui.dp(this, 36), Ui.dp(this, 36)));
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(false);
+        LinearLayout.LayoutParams slp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, 0);
+        slp.weight = 1f;
+        box.addView(scroll, slp);
+
+        LinearLayout inner = Ui.col(this);
+        scroll.addView(inner, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        buildMoreContent(inner);
+    }
+
+    /** 每次打开都重建，选项变化能立刻反映出来 */
+    private void buildMoreContent(LinearLayout box) {
+        box.removeAllViews();
+
+        LinearLayout shareRow = Ui.row(this);
+        shareRow.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 10));
+        shareRow.addView(shareEntry("微", "微信", 0xFF3EB575,
+                () -> shareTo("com.tencent.mm", "微信")), shareLp(0));
+        shareRow.addView(shareEntry("Q", "QQ", 0xFF2D8CF0,
+                () -> shareTo("com.tencent.mobileqq", "QQ")), shareLp(10));
+        shareRow.addView(shareEntry("链", "复制链接", 0xFF8C9099,
+                this::copyLink), shareLp(10));
+        shareRow.addView(shareEntry("更", "更多", 0xFF8C9099,
+                this::systemShare), shareLp(10));
+        box.addView(shareRow);
+
+        LinearLayout card1 = groupCard();
+        addSpeedGroup(card1);
+        addRow(card1, R.drawable.ic_clean, "清屏播放", "", () -> {
+            hideMore();
+            enterCleanMode();
+        }, false);
+        addRow(card1, R.drawable.ic_download, "下载到本地", "", this::showDownload, true);
+        addRow(card1, R.drawable.ic_aspect, "画幅设置", DISPLAY_MODES[displayMode],
+                this::showAspectSheet, true);
+        box.addView(card1);
+
+        LinearLayout card2 = groupCard();
+        addRow(card2, R.drawable.ic_clock, "定时关闭", sleepLabel(), this::showSleepSheet, true);
+        addRow(card2, R.drawable.ic_pip, "小窗播放", "", this::enterPip, false);
+        addRow(card2, R.drawable.ic_cast, "投屏", "", this::showCastSheet, true);
+        box.addView(card2);
+    }
+
+    private LinearLayout.LayoutParams shareLp(int leftDp) {
+        LinearLayout.LayoutParams lp = Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.weight = 1f;
+        lp.leftMargin = Ui.dp(this, leftDp);
+        return lp;
+    }
+
+    private LinearLayout groupCard() {
+        LinearLayout card = Ui.col(this);
+        card.setBackground(Ui.round(Ui.darkGlass ? 0xFF262628 : 0xFFF4F5F7, Ui.dp(this, 12)));
+        card.setPadding(Ui.dp(this, 6), Ui.dp(this, 6), Ui.dp(this, 6), Ui.dp(this, 6));
+        LinearLayout.LayoutParams lp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = Ui.dp(this, 10);
+        card.setLayoutParams(lp);
+        return card;
+    }
+
+    private void addSpeedGroup(LinearLayout card) {
+        LinearLayout row = Ui.row(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(Ui.dp(this, 10), Ui.dp(this, 4), Ui.dp(this, 10), Ui.dp(this, 10));
+        card.addView(row, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        row.addView(Ui.text(this, "倍速", 12.5f,
+                Ui.darkGlass ? 0xFF9AA0A8 : 0xFF8C9099));
+        for (final float v : SPEEDS) {
+            TextView c = chip(fmtSpeed(v), Math.abs(v - speed) < 0.01f);
+            c.setOnClickListener(t -> {
+                applySpeed(v);
+                buildMoreContentRefresh();
+            });
+            LinearLayout.LayoutParams lp = Ui.lp(0, Ui.dp(this, 30));
+            lp.weight = 1f;
+            lp.leftMargin = Ui.dp(this, 4);
+            row.addView(c, lp);
+        }
+    }
+
+    /** 选项变了重建面板内容 */
+    private void buildMoreContentRefresh() {
+        if (moreLayer == null) return;
+        View v = moreLayer.getChildAt(0);
+        if (!(v instanceof FrameLayout)) return;
+        FrameLayout holder = (FrameLayout) v;
+        if (holder.getChildCount() == 0) return;
+        View boxView = holder.getChildAt(0);
+        if (!(boxView instanceof LinearLayout)) return;
+        LinearLayout box = (LinearLayout) boxView;
+        for (int i = box.getChildCount() - 1; i >= 0; i--) {
+            View child = box.getChildAt(i);
+            if (child instanceof ScrollView) {
+                View inner = ((ScrollView) child).getChildAt(0);
+                if (inner instanceof LinearLayout) buildMoreContent((LinearLayout) inner);
+                return;
+            }
+        }
+    }
+
+    private TextView chip(String text, boolean on) {
+        TextView chip = Ui.text(this, text, 11.5f, chipTextColor(on));
+        chip.setGravity(Gravity.CENTER);
+        chip.setPadding(0, 0, 0, 0);
+        chip.setBackground(chipBg(on));
+        return chip;
+    }
+
+    private GradientDrawable chipBg(boolean on) {
+        if (on) return Ui.round(Ui.darkGlass ? 0xFF3A3A3C : 0xFFE4E6EA, Ui.dp(this, 9));
+        return Ui.round(0x00000000, Ui.dp(this, 9));
+    }
+
+    private int chipTextColor(boolean on) {
+        if (Ui.darkGlass) return on ? 0xFFFFFFFF : 0xFF8A8F98;
+        return on ? 0xFF23262B : 0xFF8C9099;
+    }
+
+    private void addRow(LinearLayout card, int icon, String title, String value,
+                        Runnable click, boolean arrow) {
+        LinearLayout row = Ui.row(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setClickable(true);
+        row.setPadding(Ui.dp(this, 10), 0, Ui.dp(this, 10), 0);
+        row.setOnClickListener(v -> click.run());
+        card.addView(row, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 48)));
+
+        ImageView iv = new ImageView(this);
+        iv.setImageResource(icon);
+        iv.setColorFilter(Ui.darkGlass ? 0xFFE6E9EE : 0xFF23262B);
+        row.addView(iv, Ui.lp(Ui.dp(this, 20), Ui.dp(this, 20)));
+
+        TextView name = Ui.text(this, " " + title, 13f,
+                Ui.darkGlass ? 0xFFE6E9EE : 0xFF23262B);
+        LinearLayout.LayoutParams nlp = Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
+        nlp.weight = 1f;
+        nlp.leftMargin = Ui.dp(this, 6);
+        row.addView(name, nlp);
+
+        String tail = value == null ? "" : value;
+        if (arrow && !tail.isEmpty()) tail = tail + " ›";
+        if (arrow && tail.isEmpty()) tail = "›";
+        row.addView(Ui.text(this, tail, 12f,
+                Ui.darkGlass ? 0xFF8A8F98 : 0xFF8C9099));
+    }
+
+    private LinearLayout shareEntry(String glyph, String label, int color, Runnable click) {
+        LinearLayout box = Ui.col(this);
+        box.setGravity(Gravity.CENTER_HORIZONTAL);
+        box.setClickable(true);
+        box.setOnClickListener(v -> {
+            hideMore();
+            click.run();
+        });
+        TextView circle = Ui.text(this, glyph, 15f, 0xFFFFFFFF);
+        circle.setGravity(Gravity.CENTER);
+        circle.setBackground(Ui.round(color, Ui.dp(this, 24)));
+        box.addView(circle, Ui.lp(Ui.dp(this, 48), Ui.dp(this, 48)));
+        TextView name = Ui.text(this, label, 10.5f,
+                Ui.darkGlass ? 0xFFB9BEC7 : 0xFF5C6169);
+        name.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams nlp = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        nlp.topMargin = Ui.dp(this, 6);
+        box.addView(name, nlp);
+        return box;
+    }
+
+    private void toggleMore() {
+        if (moreOpen) hideMore();
+        else showMore();
+    }
+
+    private void showMore() {
+        if (moreLayer == null) return;
+        moreOpen = true;
+        ui.removeCallbacks(hideTask);
+        buildMoreContentRefresh();
+        View holder = moreLayer.getChildAt(0);
+        if (holder != null) {
+            holder.setTranslationY(holder.getHeight() > 0 ? holder.getHeight() : 400);
+            holder.animate().translationY(0f).setDuration(220).start();
+        }
+        moreLayer.setVisibility(View.VISIBLE);
+        moreLayer.setAlpha(0f);
+        moreLayer.animate().alpha(1f).setDuration(160).start();
+    }
+
+    private void hideMore() {
+        if (moreLayer == null || !moreOpen) return;
+        moreOpen = false;
+        View holder = moreLayer.getChildAt(0);
+        if (holder != null) {
+            holder.animate().translationY(holder.getHeight()).setDuration(180)
+                    .withEndAction(() -> moreLayer.setVisibility(View.GONE)).start();
+        } else {
+            moreLayer.setVisibility(View.GONE);
+        }
+        moreLayer.animate().alpha(0f).setDuration(140).start();
+    }
+
+    // ================================================================ 选集 / 评论 / 详情面板
+
+    private void buildPanel() {
+        panelLayer = new FrameLayout(this);
+        panelLayer.setBackgroundColor(0x99000000);
+        panelLayer.setVisibility(View.GONE);
+        panelLayer.setOnClickListener(v -> closePanel());
+        root.addView(panelLayer, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        panelCard = new FrameLayout(this);
+        panelCard.setBackground(Ui.round(Ui.darkGlass ? 0xFF1B1B1D : 0xFFF7F7F9,
+                Ui.dp(this, 18)));
+        panelCard.setClickable(true);
+        panelLayer.addView(panelCard);
+
+        panelEpBox = buildEpPanelContent();
+        panelCommentBox = buildCommentPanelContent();
+        panelDetailBox = buildDetailPanelContent();
+        panelCard.addView(panelEpBox, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        panelCard.addView(panelCommentBox, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        panelCard.addView(panelDetailBox, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        panelEpBox.setVisibility(View.GONE);
+        panelCommentBox.setVisibility(View.GONE);
+        panelDetailBox.setVisibility(View.GONE);
+
+        panelCard.setOnTouchListener(new View.OnTouchListener() {
+            private float sx = 0f;
+            private float sy = 0f;
+
+            @Override
+            public boolean onTouch(View v, MotionEvent e) {
+                if (panelWhich != P_DETAIL) return false;
+                switch (e.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        sx = e.getRawX();
+                        sy = e.getRawY();
+                        break;
+                    case MotionEvent.ACTION_MOVE: {
+                        float dx = e.getRawX() - sx;
+                        float dy = Math.abs(e.getRawY() - sy);
+                        if (dx < -Ui.dp(PlayerActivity.this, 10) && Math.abs(dx) > dy * 1.5f) {
+                            panelCard.setTranslationX(dx);
+                        }
+                        break;
+                    }
+                    case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_CANCEL: {
+                        float dx = e.getRawX() - sx;
+                        if (dx < -Ui.dp(PlayerActivity.this, 70)) closePanel();
+                        else panelCard.animate().translationX(0f).setDuration(140).start();
+                        break;
+                    }
+                    default:
+                        break;
+                }
+                return false;
+            }
+        });
+    }
+
+    private View buildEpPanelContent() {
+        LinearLayout box = Ui.col(this);
+        box.setPadding(Ui.dp(this, 16), Ui.dp(this, 10), Ui.dp(this, 16), Ui.dp(this, 16));
+
+        LinearLayout head = Ui.row(this);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.addView(Ui.bold(this, "选集", 15f, Ui.titleText()));
+        View sp = new View(this);
+        LinearLayout.LayoutParams slp = Ui.lp(0, 1);
+        slp.weight = 1f;
+        head.addView(sp, slp);
+        head.addView(iconHitDark(R.drawable.ic_close, 18, this::closePanel),
+                Ui.lp(Ui.dp(this, 36), Ui.dp(this, 36)));
+        box.addView(head);
+
+        epGrid = new GridLayout(this);
+        epGrid.setColumnCount(5);
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout.LayoutParams sc = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, 0);
+        sc.weight = 1f;
+        sc.topMargin = Ui.dp(this, 8);
+        scroll.addView(epGrid);
+        box.addView(scroll, sc);
+        return box;
+    }
+
+    private View buildCommentPanelContent() {
+        LinearLayout box = Ui.col(this);
+        LinearLayout head = Ui.row(this);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.setPadding(Ui.dp(this, 16), Ui.dp(this, 10), Ui.dp(this, 10), 0);
+        head.addView(Ui.bold(this, "评论", 15f, Ui.titleText()));
+        View sp = new View(this);
+        LinearLayout.LayoutParams slp = Ui.lp(0, 1);
+        slp.weight = 1f;
+        head.addView(sp, slp);
+        head.addView(iconHitDark(R.drawable.ic_close, 18, this::closePanel),
+                Ui.lp(Ui.dp(this, 36), Ui.dp(this, 36)));
+        box.addView(head);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        LinearLayout.LayoutParams sc = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, 0);
+        sc.weight = 1f;
+        box.addView(scroll, sc);
+
+        LinearLayout inner = Ui.col(this);
+        inner.setPadding(Ui.dp(this, 14), Ui.dp(this, 4), Ui.dp(this, 14), Ui.dp(this, 90));
+        scroll.addView(inner, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        commentBox = new CommentBox(this, commentTitle(), new CommentBox.Source() {
+            @Override
+            public void load(int page, Api.Cb<List<Models.Comment>> cb) {
+                Api.comments(videoId, ep, page, cb);
+            }
+
+            @Override
+            public void send(String text, Api.Cb<String> cb) {
+                Api.postVideoComment(videoId, ep, text, cb);
+            }
+
+            @Override
+            public void replies(long commentId, int page, Api.Cb<List<Models.Comment>> cb) {
+                Api.commentReplies(videoId, commentId, page, cb);
+            }
+
+            @Override
+            public void reply(long parentId, String text, Api.Cb<String> cb) {
+                Api.replyVideoComment(videoId, parentId, text, cb);
+            }
+        }, () -> AuthDialog.show(this, false, this::reloadComments), Store.LIKE_VCOMMENT);
+        inner.addView(commentBox, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        return box;
+    }
+
+    private View buildDetailPanelContent() {
+        LinearLayout box = Ui.col(this);
+        box.setBackground(Ui.round(Ui.darkGlass ? 0xFF151517 : 0xFFFFFFFF, Ui.dp(this, 18)));
+
+        LinearLayout head = Ui.row(this);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.setPadding(Ui.dp(this, 10), Ui.dp(this, 8), Ui.dp(this, 10), 0);
+        head.addView(iconHitDark(R.drawable.ic_back, 20, this::closePanel),
+                Ui.lp(Ui.dp(this, 40), Ui.dp(this, 40)));
+        TextView title = Ui.bold(this, "剧集详情", 15f, Ui.titleText());
+        title.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams tlp = Ui.lp(0, Ui.dp(this, 40));
+        tlp.weight = 1f;
+        head.addView(title, tlp);
+        head.addView(iconHitDark(R.drawable.ic_share, 19, this::systemShare),
+                Ui.lp(Ui.dp(this, 40), Ui.dp(this, 40)));
+        box.addView(head, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 56)));
+
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout.LayoutParams sc = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, 0);
+        sc.weight = 1f;
+        box.addView(scroll, sc);
+
+        detailBody = Ui.col(this);
+        detailBody.setPadding(Ui.dp(this, 18), Ui.dp(this, 4), Ui.dp(this, 18), Ui.dp(this, 24));
+        scroll.addView(detailBody, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        return box;
+    }
+
+    private void fillDetailPanel() {
+        if (detailBody == null) return;
+        detailBody.removeAllViews();
+        int dark = Ui.darkGlass ? 0xFFFFFFFF : 0xFF23262B;
+        int sub = Ui.darkGlass ? 0xFF9AA0A8 : 0xFF8C9099;
+
+        TextView t = Ui.bold(this,
+                dramaTitle == null || dramaTitle.isEmpty() ? "未命名" : dramaTitle, 20f, dark);
+        detailBody.addView(t);
+
+        LinearLayout meta = Ui.row(this);
+        meta.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams mlp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        mlp.topMargin = Ui.dp(this, 8);
+        TextView info = Ui.text(this,
+                (dramaFinished ? "已完结" : "连载中")
+                        + (epCount > 0 ? " · 全 " + epCount + " 集" : "")
+                        + " · 第 " + ep + " 集", 12f, sub);
+        LinearLayout.LayoutParams ilp = Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ilp.weight = 1f;
+        meta.addView(info, ilp);
+        detailBody.addView(meta, mlp);
+
+        TextView syn = Ui.text(this, synopsisText == null || synopsisText.isEmpty()
+                ? "暂无简介" : synopsisText, 13f, dark);
+        syn.setLineSpacing(Ui.dp(this, 3), 1f);
+        LinearLayout.LayoutParams slp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        slp.topMargin = Ui.dp(this, 14);
+        detailBody.addView(syn, slp);
+
+        TextView eps = Ui.text(this, "选集 · 第 " + ep + " 集 ›", 13f, Ui.C_AMBER);
+        eps.setPadding(0, Ui.dp(this, 14), 0, Ui.dp(this, 14));
+        eps.setOnClickListener(v -> {
+            closePanel();
+            openEpisodes();
+        });
+        detailBody.addView(eps);
+
+        TextView go = Ui.text(this, "打开完整详情页 ›", 13f, sub);
+        go.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 6));
+        go.setOnClickListener(v -> {
+            closePanel();
+            openDetail();
+        });
+        detailBody.addView(go);
+    }
+
+    private String commentTitle() {
+        return "评论 · 第 " + ep + " 集";
+    }
+
+    private void reloadComments() {
+        if (commentBox != null) {
+            commentBox.setTitle(commentTitle());
+            commentBox.reload();
+        }
+    }
+
+    private void openEpisodes() {
+        if (!streamUrl.isEmpty()) {
+            flashTip("正文视频没有选集", 1200);
+            return;
+        }
+        showPanel(P_EP);
+    }
+
+    private void openComments() {
+        if (videoId <= 0) {
+            flashTip("正文视频没有评论区", 1200);
+            return;
+        }
+        showPanel(P_COMMENT);
+    }
+
+    private void openDramaDetail() {
+        if (videoId <= 0) {
+            flashTip("正文视频没有剧集详情", 1200);
+            return;
+        }
+        showPanel(P_DETAIL);
+    }
+
+    private void showPanel(int which) {
+        if (panelOpen) {
+            boolean same = panelWhich == which;
+            closePanel();
+            if (same) return;
+        }
+        panelOpen = true;
+        panelWhich = which;
+        ui.removeCallbacks(hideTask);
+        panelEpBox.setVisibility(which == P_EP ? View.VISIBLE : View.GONE);
+        panelCommentBox.setVisibility(which == P_COMMENT ? View.VISIBLE : View.GONE);
+        panelDetailBox.setVisibility(which == P_DETAIL ? View.VISIBLE : View.GONE);
+        if (which == P_EP) buildEpisodeGrid();
+        if (which == P_DETAIL) fillDetailPanel();
+
+        boolean land = isLandscape();
+        boolean fromRight = land || which == P_DETAIL;
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) panelCard.getLayoutParams();
+        int screenW = getResources().getDisplayMetrics().widthPixels;
+        int screenH = getResources().getDisplayMetrics().heightPixels;
+        if (fromRight) {
+            lp.width = land ? (int) (screenW * 0.46f) : (int) (screenW * 0.92f);
+            lp.height = ViewGroup.LayoutParams.MATCH_PARENT;
+            lp.gravity = land ? Gravity.END : (Gravity.END | Gravity.TOP);
+            panelCard.setTranslationX(lp.width);
+            panelCard.setTranslationY(0f);
+        } else {
+            lp.width = ViewGroup.LayoutParams.MATCH_PARENT;
+            lp.height = (int) (screenH * 0.72f);
+            lp.gravity = Gravity.BOTTOM;
+            panelCard.setTranslationX(0f);
+            panelCard.setTranslationY(lp.height);
+        }
+        panelCard.setLayoutParams(lp);
+
+        panelLayer.setVisibility(View.VISIBLE);
+        panelLayer.setAlpha(0f);
+        panelLayer.animate().alpha(1f).setDuration(180).start();
+        panelCard.animate().translationX(0f).translationY(0f).setDuration(240).start();
+        if (which != P_DETAIL) setControlsAlpha(0f, 160);
+
+        if (which == P_COMMENT && commentBox != null) {
+            try {
+                commentBox.setTitle(commentTitle());
+                commentBox.reload();
+            } catch (Throwable t) {
+                flashTip("评论加载失败：" + t.getClass().getSimpleName(), 2000);
+            }
+        }
+    }
+
+    private void closePanel() {
+        if (!panelOpen) return;
+        panelOpen = false;
+        boolean land = isLandscape();
+        boolean fromRight = land || panelWhich == P_DETAIL;
+        panelWhich = P_NONE;
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) panelCard.getLayoutParams();
+        panelCard.animate()
+                .translationX(fromRight ? lp.width : 0f)
+                .translationY(fromRight ? 0f : lp.height)
+                .setDuration(200)
+                .withEndAction(() -> panelLayer.setVisibility(View.GONE))
+                .start();
+        panelLayer.animate().alpha(0f).setDuration(160).start();
+        controlsVisible = true;
+        setControlsAlpha(1f, 160);
+        scheduleHide();
+    }
+
+    // ================================================================ 下载选集弹窗
+
+    private void buildDownloadSheet() {
+        downloadLayer = new FrameLayout(this);
+        downloadLayer.setBackgroundColor(0x99000000);
+        downloadLayer.setVisibility(View.GONE);
+        downloadLayer.setOnClickListener(v -> hideDownload());
+        root.addView(downloadLayer, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        downloadCard = new FrameLayout(this);
+        downloadCard.setBackground(Ui.round(Ui.darkGlass ? 0xFF1B1B1D : 0xFFFFFFFF,
+                Ui.dp(this, 16)));
+        downloadCard.setClickable(true);
+        FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                (int) (getResources().getDisplayMetrics().heightPixels * 0.82f));
+        clp.gravity = Gravity.BOTTOM;
+        downloadLayer.addView(downloadCard, clp);
+
+        LinearLayout box = Ui.col(this);
+        downloadCard.addView(box, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        LinearLayout head = Ui.row(this);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.setPadding(Ui.dp(this, 10), Ui.dp(this, 12), Ui.dp(this, 14), 0);
+        box.addView(head, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 46)));
+
+        head.addView(iconHitDark(R.drawable.ic_close, 18, this::hideDownload),
+                Ui.lp(Ui.dp(this, 40), Ui.dp(this, 40)));
+        TextView title = Ui.bold(this, "下载到本地", 16f,
+                Ui.darkGlass ? 0xFFFFFFFF : 0xFF23262B);
+        title.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams tlp = Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tlp.weight = 1f;
+        head.addView(title, tlp);
+        downloadAll = Ui.text(this, "全选", 13f, Ui.darkGlass ? 0xFFB9BEC7 : 0xFF5C6169);
+        downloadAll.setPadding(Ui.dp(this, 10), Ui.dp(this, 6), Ui.dp(this, 4), Ui.dp(this, 6));
+        downloadAll.setOnClickListener(v -> toggleSelectAll());
+        head.addView(downloadAll);
+
+        downloadTabs = Ui.row(this);
+        downloadTabs.setPadding(Ui.dp(this, 12), Ui.dp(this, 4), Ui.dp(this, 12), 0);
+        box.addView(downloadTabs, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 44)));
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(false);
+        LinearLayout.LayoutParams slp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, 0);
+        slp.weight = 1f;
+        box.addView(scroll, slp);
+
+        downloadGrid = new LinearLayout(this);
+        downloadGrid.setOrientation(LinearLayout.VERTICAL);
+        downloadGrid.setPadding(Ui.dp(this, 14), Ui.dp(this, 6), Ui.dp(this, 14), 0);
+        scroll.addView(downloadGrid, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout foot = Ui.row(this);
+        foot.setGravity(Gravity.CENTER_VERTICAL);
+        foot.setPadding(Ui.dp(this, 14), Ui.dp(this, 8), Ui.dp(this, 14), Ui.dp(this, 14));
+        box.addView(foot, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView mine = Ui.text(this, "我的下载", 13.5f,
+                Ui.darkGlass ? 0xFFE6E9EE : 0xFF23262B);
+        mine.setGravity(Gravity.CENTER);
+        mine.setBackground(Ui.stroke(0x00000000,
+                Ui.darkGlass ? 0xFF3A3A3C : 0xFFE0E2E6, Ui.dp(this, 10), 1));
+        mine.setOnClickListener(v -> showMineDownloads());
+        LinearLayout.LayoutParams mlp = Ui.lp(0, Ui.dp(this, 44));
+        mlp.weight = 1f;
+        mlp.rightMargin = Ui.dp(this, 12);
+        foot.addView(mine, mlp);
+
+        TextView start = Ui.text(this, "开始下载", 13.5f, Ui.onAmber());
+        start.setGravity(Gravity.CENTER);
+        start.setBackground(Ui.round(Ui.C_AMBER, Ui.dp(this, 10)));
+        start.setOnClickListener(v -> startDownloadSelected());
+        LinearLayout.LayoutParams stp = Ui.lp(0, Ui.dp(this, 44));
+        stp.weight = 1f;
+        foot.addView(start, stp);
+
+        buildDownloadRanges();
+    }
+
+    private int totalEps() {
+        if (epCount > 0) return epCount;
+        if (!episodes.isEmpty()) {
+            int max = 0;
+            for (Models.Episode e : episodes) max = Math.max(max, e.ep);
+            return max;
+        }
+        return Math.max(1, ep);
+    }
+
+    private int[] rangeBound() {
+        int total = totalEps();
+        int start = downloadRange * 30 + 1;
+        int end = Math.min(total, start + 29);
+        return new int[]{start, Math.max(start, end)};
+    }
+
+    private void buildDownloadRanges() {
+        if (downloadTabs == null) return;
+        downloadTabs.removeAllViews();
+        int total = totalEps();
+        int pages = Math.max(1, (total + 29) / 30);
+        HorizontalScrollView hs = new HorizontalScrollView(this);
+        hs.setHorizontalScrollBarEnabled(false);
+        LinearLayout row = Ui.row(this);
+        hs.addView(row);
+        downloadTabs.addView(hs, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        for (int i = 0; i < pages; i++) {
+            final int idx = i;
+            int st = i * 30 + 1;
+            int en = Math.min(total, st + 29);
+            TextView tab = Ui.text(this, st + "-" + en, 13f,
+                    i == downloadRange ? Ui.C_AMBER
+                            : (Ui.darkGlass ? 0xFF9AA0A8 : 0xFF8C9099));
+            tab.setGravity(Gravity.CENTER);
+            tab.setPadding(Ui.dp(this, 14), 0, Ui.dp(this, 14), 0);
+            if (i == downloadRange) tab.setBackground(Ui.round(0x33F5A623, Ui.dp(this, 8)));
+            tab.setOnClickListener(v -> {
+                downloadRange = idx;
+                buildDownloadRanges();
+            });
+            row.addView(tab, Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 34)));
+        }
+        buildDownloadGrid();
+    }
+
+    private void buildDownloadGrid() {
+        if (downloadGrid == null) return;
+        downloadGrid.removeAllViews();
+        int[] b = rangeBound();
+        int start = b[0], end = b[1];
+        int col = 6;
+        int gap = Ui.dp(this, 8);
+        int pad = Ui.dp(this, 28);
+        int cellW = (getResources().getDisplayMetrics().widthPixels - pad - gap * (col - 1)) / col;
+        LinearLayout row = null;
+        for (int n = start; n <= end; n++) {
+            if ((n - start) % col == 0) {
+                row = Ui.row(this);
+                LinearLayout.LayoutParams rlp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+                if (n > start) rlp.topMargin = gap;
+                downloadGrid.addView(row, rlp);
+            }
+            final int num = n;
+            FrameLayout cell = new FrameLayout(this);
+            cell.setClickable(true);
+            cell.setOnClickListener(v -> {
+                if (downloadSelected.contains(num)) downloadSelected.remove(num);
+                else downloadSelected.add(num);
+                buildDownloadGrid();
+            });
+            LinearLayout.LayoutParams clp = Ui.lp(cellW, cellW);
+            if ((n - start) % col > 0) clp.leftMargin = gap;
+            row.addView(cell, clp);
+            drawDownloadCell(cell, num);
+        }
+        if (downloadAll != null) {
+            int[] rb = rangeBound();
+            boolean all = true;
+            for (int n = rb[0]; n <= rb[1]; n++) {
+                if (!downloadSelected.contains(n)) {
+                    all = false;
+                    break;
+                }
+            }
+            downloadAll.setText(all ? "取消全选" : "全选");
+        }
+    }
+
+    private void drawDownloadCell(FrameLayout cell, int num) {
+        cell.removeAllViews();
+        boolean on = downloadSelected.contains(num);
+        String localPath = videoId > 0 ? Store.get(this).localFile(videoId, num) : null;
+        boolean cached = localPath != null && !localPath.isEmpty();
+
+        cell.setBackground(on
+                ? Ui.stroke(0x33F5A623, Ui.C_AMBER, Ui.dp(this, 10), Math.max(1, Ui.dp(this, 1)))
+                : Ui.round(Ui.darkGlass ? 0xFF262628 : 0xFFF4F5F7, Ui.dp(this, 10)));
+
+        TextView numTv = Ui.text(this, String.valueOf(num), 13f,
+                on ? Ui.C_AMBER : (Ui.darkGlass ? 0xFFE6E9EE : 0xFF23262B));
+        FrameLayout.LayoutParams nlp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        nlp.gravity = Gravity.START | Gravity.TOP;
+        nlp.leftMargin = Ui.dp(this, 9);
+        nlp.topMargin = Ui.dp(this, 7);
+        cell.addView(numTv, nlp);
+
+        View dot = new View(this);
+        dot.setBackground(on
+                ? Ui.round(Ui.C_AMBER, Ui.dp(this, 6))
+                : Ui.stroke(0x00000000, Ui.darkGlass ? 0x66FFFFFF : 0xFFC9CCD2,
+                Ui.dp(this, 6), Math.max(1, Ui.dp(this, 1))));
+        FrameLayout.LayoutParams dlp = new FrameLayout.LayoutParams(
+                Ui.dp(this, 12), Ui.dp(this, 12));
+        dlp.gravity = Gravity.END | Gravity.BOTTOM;
+        dlp.rightMargin = Ui.dp(this, 8);
+        dlp.bottomMargin = Ui.dp(this, 8);
+        cell.addView(dot, dlp);
+
+        if (cached) {
+            TextView tag = Ui.text(this, "已缓存", 8.5f, Ui.C_AMBER);
+            FrameLayout.LayoutParams tlp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            tlp.gravity = Gravity.START | Gravity.BOTTOM;
+            tlp.leftMargin = Ui.dp(this, 9);
+            tlp.bottomMargin = Ui.dp(this, 6);
+            cell.addView(tag, tlp);
+        }
+    }
+
+    private void toggleSelectAll() {
+        int[] b = rangeBound();
+        boolean all = true;
+        for (int n = b[0]; n <= b[1]; n++) {
+            if (!downloadSelected.contains(n)) {
+                all = false;
+                break;
+            }
+        }
+        for (int n = b[0]; n <= b[1]; n++) {
+            if (all) downloadSelected.remove(n);
+            else downloadSelected.add(n);
+        }
+        buildDownloadGrid();
+    }
+
+    private void showDownload() {
+        hideMore();
+        if (downloadLayer == null) buildDownloadSheet();
+        if (videoId <= 0) {
+            flashTip("正文视频不支持下载", 1200);
+            return;
+        }
+        downloadOpen = true;
+        ui.removeCallbacks(hideTask);
+        downloadRange = 0;
+        buildDownloadRanges();
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) downloadCard.getLayoutParams();
+        downloadCard.setTranslationY(lp.height);
+        downloadLayer.setVisibility(View.VISIBLE);
+        downloadLayer.setAlpha(0f);
+        downloadLayer.animate().alpha(1f).setDuration(160).start();
+        downloadCard.animate().translationY(0f).setDuration(240).start();
+    }
+
+    private void hideDownload() {
+        if (!downloadOpen || downloadCard == null) return;
+        downloadOpen = false;
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) downloadCard.getLayoutParams();
+        downloadCard.animate().translationY(lp.height).setDuration(200)
+                .withEndAction(() -> downloadLayer.setVisibility(View.GONE)).start();
+        downloadLayer.animate().alpha(0f).setDuration(160).start();
+    }
+
+    private void showMineDownloads() {
+        if (videoId <= 0) {
+            flashTip("正文视频没有离线缓存", 1200);
+            return;
+        }
+        int n = 0;
+        for (int i = 1; i <= totalEps(); i++) {
+            String p = Store.get(this).localFile(videoId, i);
+            if (p != null && !p.isEmpty() && Store.get(this).isFileAlive(p)) n++;
+        }
+        flashTip(n > 0 ? "已缓存 " + n + " 集，可在「我的 · 离线缓存」管理" : "还没有下载过本剧", 1800);
+    }
+
+    private void startDownloadSelected() {
+        if (downloadSelected.isEmpty()) {
+            flashTip("先选几集再下载", 1200);
+            return;
+        }
+        final List<Integer> queue = new ArrayList<>(downloadSelected);
+        downloadSelected.clear();
+        buildDownloadGrid();
+        hideDownload();
+        flashTip("开始下载 " + queue.size() + " 集", 1200);
+        downloadQueue(queue, 0);
+    }
+
+    private void downloadQueue(final List<Integer> queue, final int index) {
+        if (index >= queue.size()) {
+            flashTip("全部下载完成", 1500);
+            return;
+        }
+        final int targetEp = queue.get(index);
+        String existing = Store.get(this).localFile(videoId, targetEp);
+        if (existing != null && !existing.isEmpty() && Store.get(this).isFileAlive(existing)) {
+            downloadQueue(queue, index + 1);
+            return;
+        }
+        Api.playback(videoId, targetEp, new Api.Cb<String>() {
+            @Override
+            public void ok(String url) {
+                if (url == null || url.isEmpty()) {
+                    downloadQueue(queue, index + 1);
+                    return;
+                }
+                String series = dramaTitle == null || dramaTitle.isEmpty() ? "未命名" : dramaTitle;
+                HlsDownloader.download(PlayerActivity.this, url, series,
+                        "第" + targetEp + "集.mp4", new HlsDownloader.Cb() {
+                            @Override
+                            public void onProgress(int done, int total, String note) {
+                                runOnUiThread(() -> flashTip("下载第 " + targetEp + " 集 "
+                                        + done + "/" + total, 900));
+                            }
+
+                            @Override
+                            public void onDone(String path) {
+                                if (path != null && !path.isEmpty()) {
+                                    Store.get(PlayerActivity.this)
+                                            .saveLocalFile(videoId, targetEp, path);
+                                }
+                                runOnUiThread(() -> downloadQueue(queue, index + 1));
+                            }
+
+                            @Override
+                            public void onErr(String msg) {
+                                runOnUiThread(() -> downloadQueue(queue, index + 1));
+                            }
+                        });
+            }
+
+            @Override
+            public void err(String msg) {
+                downloadQueue(queue, index + 1);
+            }
+        });
+    }
+
+    // ================================================================ 画幅 / 定时关闭
+
+    private void buildChoiceSheet() {
+        choiceLayer = new FrameLayout(this);
+        choiceLayer.setBackgroundColor(0x99000000);
+        choiceLayer.setVisibility(View.GONE);
+        choiceLayer.setOnClickListener(v -> hideChoice());
+        root.addView(choiceLayer, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        choiceCard = new FrameLayout(this);
+        choiceCard.setBackground(Ui.round(Ui.darkGlass ? 0xFF1B1B1D : 0xFFFFFFFF, Ui.dp(this, 16)));
+        choiceCard.setClickable(true);
+        FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clp.gravity = Gravity.BOTTOM;
+        choiceLayer.addView(choiceCard, clp);
+
+        LinearLayout box = Ui.col(this);
+        box.setPadding(Ui.dp(this, 16), Ui.dp(this, 10), Ui.dp(this, 16), Ui.dp(this, 18));
+        choiceCard.addView(box, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout head = Ui.row(this);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        box.addView(head, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 44)));
+        choiceTitle = Ui.bold(this, "", 15.5f, Ui.darkGlass ? 0xFFFFFFFF : 0xFF23262B);
+        choiceTitle.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams tlp = Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tlp.weight = 1f;
+        head.addView(choiceTitle, tlp);
+        head.addView(iconHitDark(R.drawable.ic_close, 18, this::hideChoice),
+                Ui.lp(Ui.dp(this, 36), Ui.dp(this, 36)));
+
+        choiceList = Ui.col(this);
+        box.addView(choiceList, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+    }
+
+    private void showChoiceSheet(String title, String[] items, int checked, IntPick pick) {
+        if (choiceLayer == null) buildChoiceSheet();
+        choiceTitle.setText(title);
+        choiceList.removeAllViews();
+        for (int i = 0; i < items.length; i++) {
+            final int idx = i;
+            LinearLayout row = Ui.row(this);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setClickable(true);
+            row.setPadding(Ui.dp(this, 12), 0, Ui.dp(this, 12), 0);
+            row.setOnClickListener(v -> {
+                hideChoice();
+                pick.onPick(idx);
+            });
+            row.setBackground(Ui.round(Ui.darkGlass ? 0xFF262628 : 0xFFF4F5F7, Ui.dp(this, 10)));
+            TextView name = Ui.text(this, items[i], 13.5f,
+                    i == checked ? Ui.C_AMBER : (Ui.darkGlass ? 0xFFE6E9EE : 0xFF23262B));
+            LinearLayout.LayoutParams nlp = Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
+            nlp.weight = 1f;
+            row.addView(name, nlp);
+            if (i == checked) row.addView(Ui.text(this, "✓", 14f, Ui.C_AMBER));
+            LinearLayout.LayoutParams rlp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                    Ui.dp(this, 50));
+            rlp.topMargin = Ui.dp(this, 4);
+            choiceList.addView(row, rlp);
+        }
+        choiceCard.setTranslationY(Ui.dp(this, 240));
+        choiceLayer.setVisibility(View.VISIBLE);
+        choiceLayer.setAlpha(0f);
+        choiceLayer.animate().alpha(1f).setDuration(160).start();
+        choiceCard.animate().translationY(0f).setDuration(220).start();
+    }
+
+    private void hideChoice() {
+        if (choiceCard == null || choiceLayer == null) return;
+        if (choiceLayer.getVisibility() != View.VISIBLE) return;
+        choiceCard.animate().translationY(Ui.dp(this, 400)).setDuration(180)
+                .withEndAction(() -> choiceLayer.setVisibility(View.GONE)).start();
+        choiceLayer.animate().alpha(0f).setDuration(140).start();
+    }
+
+    private interface IntPick {
+        void onPick(int index);
+    }
+
+    private final java.util.List<Dlna.Device> castDevices = new java.util.ArrayList<>();
+
+    private void showCastSheet() {
+        hideMore();
+        castDevices.clear();
+        showChoiceSheet("投屏到", new String[]{"正在搜索设备…"}, -1, index -> {
+        });
+        flashTip("正在搜索投屏设备…", 1600);
+        Dlna.discover((list, done) -> runOnUiThread(() -> {
+            if (list == null || list.isEmpty()) {
+                if (done && choiceLayer != null
+                        && choiceLayer.getVisibility() == View.VISIBLE) {
+                    showChoiceSheet("投屏到",
+                            new String[]{"没搜到设备，确认电视与手机在同一 Wi-Fi"}, -1,
+                            index -> {
+                            });
+                }
+                return;
+            }
+            castDevices.addAll(list);
+            if (choiceLayer == null || choiceLayer.getVisibility() != View.VISIBLE) return;
+            String[] names = new String[castDevices.size()];
+            for (int i = 0; i < castDevices.size(); i++) names[i] = castDevices.get(i).name;
+            final java.util.List<Dlna.Device> devices = new java.util.ArrayList<>(castDevices);
+            showChoiceSheet("投屏到", names, -1, index -> {
+                String url = currentUrl;
+                if (url == null || url.isEmpty()) {
+                    flashTip("还没有可投的播放地址", 1400);
+                    return;
+                }
+                Dlna.play(devices.get(index), url, dramaTitle);
+                flashTip("已投到 " + devices.get(index).name, 1600);
+            });
+        }));
+    }
+
+    private void showAspectSheet() {
+        hideMore();
+        showChoiceSheet("画幅设置", DISPLAY_MODES, displayMode, index -> {
+            displayMode = index;
+            applyVideoAspect();
+            flashTip("画幅 " + DISPLAY_MODES[displayMode], 900);
+        });
+    }
+
+    private void showSleepSheet() {
+        hideMore();
+        String[] labels = new String[SLEEP_MINUTES.length];
+        for (int i = 0; i < SLEEP_MINUTES.length; i++) {
+            labels[i] = SLEEP_MINUTES[i] <= 0 ? "不开启" : SLEEP_MINUTES[i] + " 分钟";
+        }
+        int checked = 0;
+        for (int i = 0; i < SLEEP_MINUTES.length; i++) {
+            if (SLEEP_MINUTES[i] == sleepPick) checked = i;
+        }
+        showChoiceSheet("定时关闭", labels, checked, index -> {
+            sleepPick = index;
+            int minutes = SLEEP_MINUTES[index];
+            if (minutes <= 0) {
+                sleepAt = 0L;
+                flashTip("已取消定时关闭", 1200);
+            } else {
+                sleepAt = System.currentTimeMillis() + minutes * 60000L;
+                flashTip(minutes + " 分钟后关闭播放", 1500);
+                ui.postDelayed(sleepCheck, 1000L);
+            }
+        });
+    }
+
+    // ================================================================ 手势
+
+    /** 画面中心 40% 区域：长按这里打开「更多」 */
+    private boolean inCenterArea(float rawX, float rawY) {
+        if (root.getWidth() <= 0 || root.getHeight() <= 0) return false;
+        int[] loc = new int[2];
+        root.getLocationOnScreen(loc);
+        float x = rawX - loc[0];
+        float y = rawY - loc[1];
+        return x > root.getWidth() * 0.3f && x < root.getWidth() * 0.7f
+                && y > root.getHeight() * 0.28f && y < root.getHeight() * 0.72f;
+    }
+
+    private void installGestures() {
+        root.setOnTouchListener((v, e) -> {
+            switch (e.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    if (locked) {
+                        downX = e.getX();
+                        downY = e.getRawY();
+                        downTime = SystemClock.uptimeMillis();
+                        fingerMoved = false;
+                        gestureMode = G_NONE;
+                        return true;
+                    }
+                    if (SystemClock.uptimeMillis() < lockGuardUntil) {
+                        downY = -1f;
+                        return true;
+                    }
+                    ui.removeCallbacks(singleTapTask);
+                    downX = e.getX();
+                    downY = e.getRawY();
+                    downRawX = e.getRawX();
+                    downTime = SystemClock.uptimeMillis();
+                    fingerMoved = false;
+                    swipeBlocked = false;
+                    gestureMode = G_NONE;
+                    if (moreOpen) {
+                        hideMore();
+                        downY = -1f;
+                        return true;
+                    }
+                    if (downloadOpen) {
+                        hideDownload();
+                        downY = -1f;
+                        return true;
+                    }
+                    if (speedPop != null && speedPop.getVisibility() == View.VISIBLE) {
+                        hideSpeedPop();
+                        downY = -1f;
+                        return true;
+                    }
+                    startPos = player != null ? player.getCurrentPosition() : 0L;
+                    downInCenter = inCenterArea(downRawX, downY);
+                    if (player != null) {
+                        if (boostLocked) {
+                            // 已锁定倍速：按下直接进倍速手势，只有下滑才解锁，
+                            // 期间任何上下滑动都不再当作切集手势
+                            boosting = true;
+                        } else {
+                            ui.postDelayed(longPressTask, LONG_PRESS_MS);
+                        }
+                    }
+                    return true;
+
+                case MotionEvent.ACTION_MOVE: {
+                    if (locked) {
+                        if (Math.abs(e.getX() - downX) > Ui.dp(this, 8)
+                                || Math.abs(downY - e.getRawY()) > Ui.dp(this, 8)) {
+                            fingerMoved = true;
+                        }
+                        return true;
+                    }
+                    if (downY < 0f) return true;
+                    float dx = e.getX() - downX;
+                    float dy = downY - e.getRawY();
+                    float adx = Math.abs(dx), ady = Math.abs(dy);
+                    int slop = Ui.dp(this, 8);
+
+                    if (boosting) {
+                        int lock = lockThresholdPx(e);
+                        if (!boostLocked && dy >= lock) lockBoost();
+                        else if (boostLocked && dy <= -lock) unlockBoost();
+                        return true;
+                    }
+
+                    if (gestureMode == G_NONE && (adx > slop || ady > slop)) {
+                        ui.removeCallbacks(longPressTask);
+                        fingerMoved = true;
+                        if (swipeBlocked) {
+                            gestureMode = G_NONE;
+                        } else if (adx > ady * 1.2f && durationMs > 0) {
+                            gestureMode = G_SEEK;
+                        } else if (ady > adx * 1.2f) {
+                            gestureMode = G_SWIPE;
+                        }
+                    }
+
+                    if (gestureMode == G_SEEK) {
+                        long delta = (long) (dx / Math.max(1, root.getWidth()) * durationMs * 0.5f);
+                        long target = Math.max(0, Math.min(durationMs, startPos + delta));
+                        if (seek != null) seek.setProgress((int) (target * 1000L / durationMs));
+                        flashTip("⏱ " + Ui.hhmmss(target)
+                                + "  (" + (delta >= 0 ? "+" : "") + (delta / 1000) + "s)", 1200);
+                    } else if (gestureMode == G_SWIPE && stage != null) {
+                        dragStage(dy * 0.9f);
+                    }
+                    return true;
+                }
+
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL: {
+                    if (locked) {
+                        long heldLocked = SystemClock.uptimeMillis() - downTime;
+                        boolean isUpLocked = e.getActionMasked() == MotionEvent.ACTION_UP;
+                        if (isUpLocked && !fingerMoved && heldLocked < 320L) showLockOnly();
+                        downY = -1f;
+                        return true;
+                    }
+                    long held = SystemClock.uptimeMillis() - downTime;
+                    boolean isUp = e.getActionMasked() == MotionEvent.ACTION_UP;
+                    float dy = downY >= 0f ? downY - e.getRawY() : 0f;
+                    float adx = Math.abs(e.getX() - downX);
+                    ui.removeCallbacks(longPressTask);
+                    if (gestureMode == G_SEEK && durationMs > 0 && seek != null) {
+                        player.seekTo((long) durationMs * seek.getProgress() / 1000L);
+                        vibrate();
+                    }
+                    if (boosting && !boostLocked) stopBoost();
+                    if (boostLocked) boosting = false;
+                    // 中心区域长按后不动 → 打开「更多」；长按后上下滑仍然锁定/恢复倍速
+                    if (isUp && !fingerMoved && downInCenter && !boostLocked
+                            && held >= LONG_PRESS_MS) {
+                        stopBoost();
+                        toggleMore();
+                    }
+                    if (isUp && downY >= 0f) {
+                        if (!fingerMoved && !boosting && gestureMode == G_NONE && held < 320) {
+                            float tapX = e.getX();
+                            int tapW = root.getWidth();
+                            int side = 0;   // -1 左（快退） 1 右（快进） 0 中间
+                            if (tapW > 0) {
+                                if (tapX < tapW / 3f) side = -1;
+                                else if (tapX > tapW * 2f / 3f) side = 1;
+                            }
+                            long now = SystemClock.uptimeMillis();
+                            // 双击：同一区域 300ms 内两下
+                            boolean dbl = now - lastTapAt < 300L && side == lastTapSide;
+                            lastTapAt = now;
+                            lastTapSide = side;
+
+                            if (cleanMode) {
+                                exitCleanMode();
+                            } else if (dbl) {
+                                lastTapAt = 0L;
+                                ui.removeCallbacks(singleTapTask);
+                                if (side != 0) {
+                                    // 左右双击：快退 / 快进 5 秒
+                                    if (!isLocked()) {
+                                        jumpBy(side < 0 ? -5000L : 5000L,
+                                                side < 0 ? "«  5 秒" : "5 秒  »");
+                                    }
+                                } else {
+                                    // 中间双击：暂停/播放（竖屏横屏一致），并把控件显示出来
+                                    controlsVisible = true;
+                                    setControlsAlpha(1f, 140);
+                                    scheduleHide();
+                                    togglePlay();
+                                }
+                            } else {
+                                // 单击：显隐画面 UI（清屏）。延迟 260ms 执行，
+                                // 期间若来了第二下就按双击处理，不再先隐藏再显示
+                                ui.removeCallbacks(singleTapTask);
+                                ui.postDelayed(singleTapTask, 260L);
+                            }
+                        } else if (gestureMode == G_SWIPE) {
+                            finishSwipe(dy);
+                        }
+                    }
+                    gestureMode = G_NONE;
+                    downY = -1f;
+                    return true;
+                }
+
+                default:
+                    return true;
+            }
+        });
+    }
+
+    /**
+     * 拖动中：整页 1:1 跟手。
+     * fingerUp &gt; 0 表示手指往上推 → 舞台向上（translationY 为负），下一集从下方顶上来。
+     */
+    private void dragStage(float fingerUp) {
+        if (stage == null) return;
+        int h = swipeHeight();
+        float offset = fingerUp;
+        stage.setTranslationY(-offset);
+        if (offset > 0) {
+            // 手指往上推：下一集（画面 + UI）从下方跟着上来
+            if (cardNext != null) {
+                if (cardNextEp != ep + 1) {
+                    cardNextEp = ep + 1;
+                    fillSwipeCard(cardNext, cardNextEp);
+                    ImageView f = frameOf(cardNext);
+                    if (f != null) f.setImageDrawable(null);
+                }
+                cardNext.setTranslationY(h - offset);
+                cardNext.setVisibility(View.VISIBLE);
+            }
+            if (cardPrev != null) cardPrev.setVisibility(View.INVISIBLE);
+            ensureFrame(ep + 1, frameOf(cardNext));
+        } else if (offset < 0) {
+            if (cardPrev != null) {
+                if (cardPrevEp != ep - 1) {
+                    cardPrevEp = ep - 1;
+                    fillSwipeCard(cardPrev, cardPrevEp);
+                    ImageView f = frameOf(cardPrev);
+                    if (f != null) f.setImageDrawable(null);
+                }
+                cardPrev.setTranslationY(-h - offset);
+                cardPrev.setVisibility(View.VISIBLE);
+            }
+            if (cardNext != null) cardNext.setVisibility(View.INVISIBLE);
+            ensureFrame(ep - 1, frameOf(cardPrev));
+        } else {
+            if (cardNext != null) cardNext.setVisibility(View.INVISIBLE);
+            if (cardPrev != null) cardPrev.setVisibility(View.INVISIBLE);
+        }
+    }
+
+    private FrameLayout buildSwipeCard() {
+        FrameLayout box = new FrameLayout(this);
+        box.setBackgroundColor(0xFF000000);
+        ImageView frame = new ImageView(this);
+        frame.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        box.addView(frame, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER));
+        LinearLayout info = Ui.col(this);
+        info.setPadding(Ui.dp(this, 16), Ui.dp(this, 10), Ui.dp(this, 10),
+                Ui.dp(this, 10) + insetBottom);
+        info.setBackground(bottomVeil());
+        FrameLayout.LayoutParams ilp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ilp.gravity = Gravity.BOTTOM;
+        box.addView(info, ilp);
+
+        TextView title = Ui.bold(this, (dramaTitle == null || dramaTitle.isEmpty()
+                ? "未命名" : dramaTitle) + "  ›", 17f, 0xFFFFFFFF);
+        title.setSingleLine(true);
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        info.addView(title);
+
+        TextView sub = Ui.text(this, "第 1 集 | 正在加载…", 12.5f, 0xE6FFFFFF);
+        sub.setSingleLine(true);
+        LinearLayout.LayoutParams slp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        slp.topMargin = Ui.dp(this, 6);
+        info.addView(sub, slp);
+
+        TextView pill = Ui.text(this, epPillText(), 12.5f, 0xFFFFFFFF);
+        pill.setGravity(Gravity.CENTER_VERTICAL);
+        pill.setPadding(Ui.dp(this, 14), 0, Ui.dp(this, 14), 0);
+        pill.setBackground(Ui.round(0xE62A2A2A, Ui.dp(this, 10)));
+        LinearLayout.LayoutParams plp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                Ui.dp(this, 42));
+        plp.topMargin = Ui.dp(this, 10);
+        info.addView(pill, plp);
+        return box;
+    }
+
+    /** 换集时更新卡片上的文案（标题固定，副标题显示目标集） */
+    private void fillSwipeCard(FrameLayout card, int targetEp) {
+        if (card == null) return;
+        View last = card.getChildAt(card.getChildCount() - 1);
+        if (!(last instanceof LinearLayout)) return;
+        LinearLayout info = (LinearLayout) last;
+        if (info.getChildCount() < 2) return;
+        View v = info.getChildAt(1);
+        if (v instanceof TextView) {
+            ((TextView) v).setText("第 " + targetEp + " 集"
+                    + (epCount > 0 ? " / 全 " + epCount + " 集" : ""));
+        }
+        if (info.getChildCount() > 2) {
+            View pv = info.getChildAt(2);
+            if (pv instanceof TextView) ((TextView) pv).setText(epPillText());
+        }
+    }
+
+    private ImageView frameOf(FrameLayout card) {
+        if (card == null || card.getChildCount() == 0) return null;
+        View v = card.getChildAt(0);
+        return v instanceof ImageView ? (ImageView) v : null;
+    }
+
+    private int swipeHeight() {
+        return Math.max(Ui.dp(this, 200), root.getHeight());
+    }
+
+    private void resetCards() {
+        if (stage != null) stage.setTranslationY(0f);
+        if (cardNext != null) {
+            cardNext.setTranslationY(swipeHeight());
+            cardNext.setVisibility(View.INVISIBLE);
+        }
+        if (cardPrev != null) {
+            cardPrev.setTranslationY(-swipeHeight());
+            cardPrev.setVisibility(View.INVISIBLE);
+        }
+    }
+
+    /** 预取某一集的首帧，拖动时就有画面，不是黑屏 */
+    private void ensureFrame(final int targetEp, final ImageView card) {
+        if (card == null || targetEp <= 0) return;
+        android.graphics.Bitmap cached = frameCache.get(targetEp);
+        if (cached != null) {
+            card.setImageBitmap(cached);
+            return;
+        }
+        if (videoId <= 0 || card.getTag() != null) return;
+        card.setTag(String.valueOf(targetEp));
+        Api.playback(videoId, targetEp, new Api.Cb<String>() {
+            @Override
+            public void ok(final String url) {
+                if (url == null || url.isEmpty()) return;
+                new Thread(() -> {
+                    android.graphics.Bitmap bmp = null;
+                    try {
+                        android.media.MediaMetadataRetriever r =
+                                new android.media.MediaMetadataRetriever();
+                        java.util.HashMap<String, String> headers = new java.util.HashMap<>();
+                        headers.put("User-Agent", Api.UA);
+                        r.setDataSource(url, headers);
+                        bmp = r.getFrameAtTime(0,
+                                android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+                        r.release();
+                    } catch (Throwable ignored) {
+                    }
+                    final android.graphics.Bitmap b = bmp;
+                    if (b != null) {
+                        runOnUiThread(() -> {
+                            frameCache.put(targetEp, b);
+                            if (card.getVisibility() == View.VISIBLE
+                                    && String.valueOf(targetEp).equals(card.getTag())) {
+                                card.setImageBitmap(b);
+                            }
+                        });
+                    }
+                }).start();
+            }
+
+            @Override
+            public void err(String msg) {
+            }
+        });
+    }
+
+    /** 松手：上滑 = 下一集，下滑 = 上一集；整页跟手一起走 */
+    private void finishSwipe(float dy) {
+        if (stage == null) return;
+        if (!streamUrl.isEmpty()) {
+            flashTip("正文视频只有一条", 1200);
+            resetCards();
+            return;
+        }
+        final int h = swipeHeight();
+        int threshold = Ui.dp(this, 90);
+        boolean fastFling = Math.abs(dy) > Ui.dp(this, 36);
+        boolean goNext = dy > threshold || (fastFling && dy > 0);
+        boolean goPrev = dy < -threshold || (fastFling && dy < 0);
+        boolean canNext = epCount <= 0 || ep < epCount;
+        if (goNext && canNext) {
+            animateSwipe(-h, () -> playNext());
+            vibrate();
+        } else if (goPrev && ep > 1) {
+            animateSwipe(h, () -> playPrev());
+            vibrate();
+        } else {
+            resetCards();
+        }
+    }
+
+    private void animateSwipe(final int delta, final Runnable then) {
+        if (stage == null) return;
+        stage.animate().translationY(delta).setDuration(160)
+                .withEndAction(() -> {
+                    then.run();
+                    awaitingFrame = true;
+                    // 卡片留在原位盖住整块画面，等新视频首帧出来再揭开（无缝）
+                    stage.setTranslationY(0f);
+                    if (delta < 0 && cardNext != null) {
+                        cardNext.setTranslationY(0f);
+                        cardNext.setVisibility(View.VISIBLE);
+                    } else if (delta > 0 && cardPrev != null) {
+                        cardPrev.setTranslationY(0f);
+                        cardPrev.setVisibility(View.VISIBLE);
+                    }
+                }).start();
+    }
+
+    /** 新视频出画后揭开遮罩 */
+    private void revealAfterFirstFrame() {
+        if (!awaitingFrame) return;
+        awaitingFrame = false;
+        if (cardNext != null) cardNext.setVisibility(View.INVISIBLE);
+        if (cardPrev != null) cardPrev.setVisibility(View.INVISIBLE);
+        resetCards();
+    }
+
+    private void swipeNextEpisode() {
+        if (stage == null) return;
+        finishSwipe(-Ui.dp(this, 200));
     }
 }

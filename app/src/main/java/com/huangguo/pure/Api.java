@@ -72,6 +72,11 @@ public final class Api {
             .writeTimeout(12, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .followRedirects(true)
+            // 连接池复用：默认 5 个空闲 5 分钟，这里放宽到 8 条 / 5 分钟。
+            // 图片、接口、播放地址都走这一个 client，复用能直接省掉 TCP+TLS 握手（省电大头）
+            .connectionPool(new okhttp3.ConnectionPool(8, 5, TimeUnit.MINUTES))
+            // 并发上限：默认 64 全开在弱网下只会互相抢带宽、拖长尾请求
+            .dispatcher(new okhttp3.Dispatcher(java.util.concurrent.Executors.newFixedThreadPool(6)))
             .build();
 
     private static volatile String host;

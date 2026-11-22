@@ -118,6 +118,7 @@ public class MineLibrary extends FrameLayout {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         rv = new RecyclerView(c);
+        rv.setItemViewCacheSize(6);
         rv.setLayoutManager(new LinearLayoutManager(c));
         rv.setAdapter(adapter);
         rv.setClipToPadding(false);

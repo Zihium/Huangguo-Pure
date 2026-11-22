@@ -51,7 +51,9 @@ public final class ImageLoader {
     /** 内存缓存：首次使用时按设备内存创建（24MB 兜底） */
     private static volatile LruCache<String, Bitmap> CACHE;
 
-    private static final ExecutorService POOL = Executors.newFixedThreadPool(4);
+    /** 取图线程数按 CPU 核数走：4 核以下 3 条，避免和 UI/解码抢核心 */
+    private static final ExecutorService POOL = Executors.newFixedThreadPool(
+            Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors() - 1)));
     /** 磁盘清理单独一条低优先级线程：扫目录 + 删文件不能占着取图线程 */
     private static final ExecutorService TRIM_POOL = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "img-disk-trim");
@@ -195,7 +197,10 @@ public final class ImageLoader {
         iv.setTag(url);
         Bitmap hit = cache().get(url);
         if (hit != null) {
-            iv.setImageBitmap(hit);
+            android.graphics.drawable.Drawable cur = iv.getDrawable();
+            boolean same = cur instanceof android.graphics.drawable.BitmapDrawable
+                    && ((android.graphics.drawable.BitmapDrawable) cur).getBitmap() == hit;
+            if (!same) iv.setImageBitmap(hit);
             if (cb != null) cb.onSize(hit.getWidth(), hit.getHeight());
             return;
         }
@@ -285,6 +290,8 @@ public final class ImageLoader {
         BitmapFactory.Options opt = new BitmapFactory.Options();
         opt.inSampleSize = sampleOf(bounds.outWidth, targetW);
         opt.inPreferredConfig = Bitmap.Config.RGB_565;
+        // 已经按目标宽度采样过，再让系统按屏幕密度缩放只会多一次整图重采样
+        opt.inScaled = false;
         return BitmapFactory.decodeByteArray(data, 0, data.length, opt);
     }
 
@@ -298,6 +305,7 @@ public final class ImageLoader {
             BitmapFactory.Options opt = new BitmapFactory.Options();
             opt.inSampleSize = sampleOf(bounds.outWidth, targetW);
             opt.inPreferredConfig = Bitmap.Config.RGB_565;
+            opt.inScaled = false;
             return BitmapFactory.decodeFile(f.getAbsolutePath(), opt);
         } catch (Throwable t) {
             return null;
