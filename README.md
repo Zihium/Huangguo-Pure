@@ -17,77 +17,78 @@
 
 ## 简介
 
-Huangguo Pure 是一个第三方黄果短剧客户端。界面全部用代码写，没有 XML 布局，也没有广告和推荐流。玻璃控件会采样身下的内容，边缘折射、按压形变、拖动时光纹跟着手指走。
+Huangguo Pure 是一个第三方黄果短剧客户端。它把黄果站的内容搬进一个更干净的壳里：没有开屏广告，没有信息流推荐，界面全部用代码画出来，风格是一套自研的「液态玻璃」——控件会实时采样它背后的画面，做边缘折射、按压形变，拖动时光纹会跟着手指走。
 
-播放器的操作方式照着红果短剧来：竖屏画面居中不裁切，上下滑整页换集，左右双击快退快进 5 秒，单击收起按钮，横屏有锁定键。离线缓存、观看历史、收藏、评分都能用，账号登录后几类数据会同步到云端。
+这个项目适合两类人：只想安安静静刷短剧的普通用户，以及想看一套纯代码 Android 界面是怎么搭起来的开发者。前半部分讲功能和界面，后半部分有一栏专门讲技术。
 
 ## 液态玻璃 Dock
 
-底部 Dock 从 v1.1.0 起基于 Kyant0/AndroidLiquidGlass 重建。按住时胶囊放大到 78dp，上下各超出栏体 7dp，左右对称溢出圆角，胶囊内部能看见被折射掰弯的栏体边框。横向拖动跟手，松手吸附；拖得越快胶囊拉得越长（最多到槽位的 30%，高度不变），松手速度归零就缩回原长。光纹角度跟着手指落点走，图标强调色跟着指示器实时切换。
+底部那一排导航叫 Dock，从 v1.1.0 起用 Kyant0/AndroidLiquidGlass 重写。它不是一个静态图标栏：按住某个图标时，胶囊会放大到 78dp，上下各探出栏体 7dp，左右对称溢出圆角，胶囊内部还能看见被折射掰弯的栏体边框。
 
-胶囊与栏体两端各留 4dp，放大时向两侧溢出同样的距离，不会一端贴边、另一端空一截。
+横向拖动能跟手，松手自动吸附回最近的槽位；拖得越快胶囊拉得越长（最多到槽位的 30%，高度不变），松手速度归零就缩回原长。光纹的角度跟着手指落点走，图标的强调色跟着指示器实时切换。
 
-![Dock 演示](docs/screenshots/dock-light.gif)
+胶囊与栏体两端各留 4dp，放大时向两侧溢出同样的距离，不会出现一端贴边、另一端空一截。
+
+<p align="center"><img src="docs/screenshots/dock-light.gif" width="46%"></p>
 
 拖动时胶囊跨过相邻图标，边框被折射进胶囊内部，色散沿边缘展开：
 
-| 跨栏拖动 | 单键按压 |
-|:---:|:---:|
-| ![拖动](docs/screenshots/dock-drag-light-1.jpg) | ![按压](docs/screenshots/dock-drag-light-2.jpg) |
-
-做法上有点绕：页面是原生 View，Compose 的 `layerBackdrop` 采不到，所以 Java 侧把玻璃所在的矩形从原生视图树截成位图（静止 3 倍降采样、连续采样时 4 倍，30fps，自适应节流倍数 3），Compose 侧画进 `rememberCanvasBackdrop`，再交给 backdrop 库做 vibrancy、blur、lens 和色散。触摸、抬手惯性、切页、启动各有一段逐帧采样窗口；按在 Dock 上拖动时暂停采样，把主线程让给跟手动画。
-
-胶囊的位置、拉伸和速度都在绘制阶段读状态，不进 composition，否则每个 MOVE 事件都会重组整条 Dock 并重新 measure。
+<p align="center">
+  <img src="docs/screenshots/dock-drag-light-1.jpg" width="34%">
+  <img src="docs/screenshots/dock-drag-light-2.jpg" width="34%">
+</p>
 
 ## 首页
 
-顶栏是搜索入口和分区标签，下面是瀑布格式的剧集卡片，带评分和更新状态。往下滑是分页加载，滚动位置和标签会记住。
+顶部是搜索框和分区标签，往下是瀑布流铺开的剧集卡片，每张带封面、评分和更新状态。往下滑会分页加载更多，切到别的标签再切回来，滚动位置还停在原处。
 
-![首页](docs/screenshots/light-home.jpg)
+<p align="center"><img src="docs/screenshots/light-home.jpg" width="62%"></p>
 
 ## 发现
 
-三个分类：剧集、专题、博客，左右滑动切换，滑到边界继续滑会接到相邻的一级页面。
+发现页分三个标签：剧集、专题、博客，左右滑动切换，滑到边界继续滑会接到相邻的一级页面。
 
-| 剧集 | 专题 | 博客 |
-|:---:|:---:|:---:|
-| ![发现剧集](docs/screenshots/light-discover.jpg) | ![专题](docs/screenshots/light-topics.jpg) | ![博客](docs/screenshots/light-blog.jpg) |
+<p align="center">
+  <img src="docs/screenshots/light-discover.jpg" width="32%">
+  <img src="docs/screenshots/light-topics.jpg" width="32%">
+  <img src="docs/screenshots/light-blog.jpg" width="32%">
+</p>
 
-博客分「全部 / 黑料吃瓜 / 短剧剧评」三类。这个栏目没有 JSON 接口，直接抓站点栏目页的 HTML 再用正则解析。
+博客下面又分「全部 / 黑料吃瓜 / 短剧剧评」三类。这个栏目站点没给接口，客户端直接抓栏目页的 HTML 再解析。
 
 ## 排行榜
 
-热播、推荐、飙升三个榜单，切榜不跳页。封面加了圆角遮罩，前三名单独配色。
+热播、推荐、飙升三个榜单，切榜不跳页。封面加了圆角遮罩，前三名单独配色，一眼能看出谁在前头。
 
-![排行榜](docs/screenshots/light-rank.jpg)
+<p align="center"><img src="docs/screenshots/light-rank.jpg" width="62%"></p>
 
 ## 搜索
 
-搜索页下半部分直接带热播榜 TOP10，点条目进详情，点「去排行页」会收起搜索层并切到排行 tab。
+搜索页下半部分直接带上热播榜 TOP10，点条目进详情；点「去排行页」会收起搜索层并切到排行 tab。
 
-![搜索](docs/screenshots/light-search.jpg)
+<p align="center"><img src="docs/screenshots/light-search.jpg" width="62%"></p>
 
 ## 详情页
 
-封面头图、评分块、剧情简介、选集网格、评论区。大评分块是五颗玻璃星，按住左右拖动打分，松手提交，云端会同步。
+详情页从上到下是封面头图、评分块、剧情简介、选集网格和评论区。大评分块是五颗玻璃星，按住左右拖动打分，松手提交，云端会同步。
 
-选集网格支持点选切集，也能按住划选批量缓存。已缓存的集右上角有勾标。
+选集网格点一下是切集，按住划过去是批量勾选缓存。已经缓存的集右上角有勾标。
 
-![详情页](docs/screenshots/light-detail.jpg)
+<p align="center"><img src="docs/screenshots/light-detail.jpg" width="62%"></p>
 
 ## 播放器
 
-竖屏横屏共用一套手势。竖屏画面居中，横屏拍的剧不会贴边裁切。
+播放器照着红果短剧的操作方式做，竖屏横屏共用一套手势。竖屏画面居中，横屏拍的剧在竖屏里不会贴边裁切。
 
-![播放器 · 竖屏](docs/screenshots/player-portrait.png)
+<p align="center"><img src="docs/screenshots/player-portrait.png" width="38%"></p>
 
 横屏（点「全屏观看」或直接旋转手机）：
 
-![播放器 · 横屏](docs/screenshots/player-landscape.jpg)
+<p align="center"><img src="docs/screenshots/player-landscape.jpg" width="82%"></p>
 
 「更多」从底部升起：
 
-![更多菜单](docs/screenshots/player-more.jpg)
+<p align="center"><img src="docs/screenshots/player-more.jpg" width="38%"></p>
 
 | 手势 | 功能 |
 | --- | --- |
@@ -102,25 +103,26 @@ Huangguo Pure 是一个第三方黄果短剧客户端。界面全部用代码写
 | 点竖屏标题、横屏剧名 | 详情面板从右滑入，左滑收回 |
 | 横屏右侧锁 | 锁定后只剩锁按钮，点屏幕只把它亮出来，三秒后自己藏回 |
 
-单击和双击共用一套判定：单击等 260ms 确认不是双击才执行，所以双击不会先隐藏再弹出按钮。中间那个播放键只是视觉提示，不抢触摸。
+单击和双击共用一套判定：单击要等 260ms 确认不是双击才执行，所以双击不会先隐藏又弹出按钮。中间那个播放键只是视觉提示，不抢触摸。
 
-竖屏从上到下是返回、第 N 集、倍速、更多，画面居中，右侧竖排收藏、评论、点赞、分享，底部是剧名、热评行、进度条、选集条。横屏顶栏是返回、剧名加集数、分享、更多，中间一个锁按钮，底部一行点赞、评论、收藏，右端倍速与选集，最下面是全宽进度条。横屏的系统状态栏只在按钮显示时出现，隐藏 UI 时一起收走。
+竖屏布局从上到下是返回、第 N 集、倍速、更多；画面居中；右侧竖排收藏、评论、点赞、分享；底部是剧名、热评行、进度条、选集条。横屏顶栏是返回、剧名加集数、分享、更多，中间一个锁按钮，底部一行点赞、评论、收藏，右端倍速与选集，最下面是全宽进度条。横屏的系统状态栏只在按钮显示时出现，隐藏 UI 时一起收走。
 
-「更多」里有分享、倍速 0.75x – 3x、清屏播放、下载到本地、画幅设置、定时关闭、小窗播放、投屏。画幅和定时各自弹一个面板，选完立刻在「更多」里显示当前值。下载进独立面板，按 30 集一页铺宫格，标出已缓存集，可以全选和连续下载。投屏走应用内 DLNA，先弹设备列表并显示「正在搜索」，不跳系统投屏页。
+「更多」里有分享、倍速 0.75x – 3x、清屏播放、下载到本地、画幅设置、定时关闭、小窗播放、投屏。画幅和定时各自弹面板，选完立刻在「更多」里显示当前值。下载进独立面板，按 30 集一页铺宫格，标出已缓存集，可以全选和连续下载。投屏走应用内 DLNA，先弹设备列表并显示「正在搜索」，不跳系统投屏页。
 
-断点续播是逐集记的。音频焦点变化、插拔耳机会自动暂停。边播边缓存 180MB LRU，播放中就把下一集的地址和头几秒预热好，换集不出现加载文字。上一集和下一集的画面在拖动过程中就跟着进来，松手超过阈值才真正切换。
+断点续播是逐集记的，从任何入口点进看过的剧，都从上次停下的位置接着播。音频焦点变化、插拔耳机会自动暂停。边播边缓存 180MB LRU，播放中就把下一集的地址和头几秒预热好，换集不出现加载文字。上一集和下一集的画面在拖动过程中就跟着进来，松手超过阈值才真正切换。
 
 ## 离线缓存
 
 缓存不只是把视频存下来，断网也能打开详情页。缓存一集时同时落一份详情快照，断网进详情页直接渲染快照；没有快照但有缓存记录时，用本地记录拼一份最小的离线详情。
 
-视频按 `Download/Huangguo/<剧名>/第N集.ts` 归档，每集路径单独记表。存 TS 而不是 MP4 是有原因的：MP4 的索引在文件末尾，配合 `content://` 的随机读取在部分机型上会反复缓冲、画面卡在第一帧；TS 是流式容器，顺序读就能播。
+视频按 `Download/Huangguo/<剧名>/第N集.ts` 归档。存 TS 而不是 MP4 是有原因的：MP4 的索引在文件末尾，配 `content://` 的随机读取在部分机型上会反复缓冲、画面卡在第一帧；TS 是流式容器，顺序读就能播。
 
-下载有通知栏进度，显示已下大小、总大小和实时速度。缓存列表每行有进度条，下完显示占了多大，删除时可以选择只删某几集。
+下载有通知栏进度，能看到已下大小、总大小和实时速度。缓存列表每行有进度条，下完显示占用多大。删除时可以选择只删某几集，也可以整部删。
 
-| 离线缓存 | 批量多选 |
-|:---:|:---:|
-| ![离线缓存](docs/screenshots/light-cache.jpg) | ![批量多选](docs/screenshots/light-batch.jpg) |
+<p align="center">
+  <img src="docs/screenshots/light-cache.jpg" width="42%">
+  <img src="docs/screenshots/light-batch.jpg" width="42%">
+</p>
 
 进「我的」时会在后台核对文件还在不在（`stat` 或 MediaStore 探活），不占主线程。探活同时看长度和首字节：MediaStore 里文件被外部删掉后记录还在，`openAssetFileDescriptor` 照样能打开，只看「打开成功」会误判。
 
@@ -130,13 +132,14 @@ Huangguo Pure 是一个第三方黄果短剧客户端。界面全部用代码写
 
 收藏的剧有更新时，卡片右下角挂「有更新 N 集」角标。
 
-![我的](docs/screenshots/light-mine.jpg)
+<p align="center"><img src="docs/screenshots/light-mine.jpg" width="62%"></p>
 
 ## 设置
 
-| 设置 | 关于 |
-|:---:|:---:|
-| ![设置](docs/screenshots/light-settings.jpg) | ![关于](docs/screenshots/light-about.jpg) |
+<p align="center">
+  <img src="docs/screenshots/light-settings.jpg" width="42%">
+  <img src="docs/screenshots/light-about.jpg" width="42%">
+</p>
 
 - 外观：跟随系统、浅色、深色，改动即时生效。切主题时先换调色板再重建当前页；播放器不参与，正在播的视频不重建
 - 缓存清理：分两级，先按剧名，点进去按集数，可以单集删也可以整剧删；标题下方显示当前缓存路径
@@ -146,33 +149,42 @@ Huangguo Pure 是一个第三方黄果短剧客户端。界面全部用代码写
 
 ## 深色模式
 
-深色不是反色。玻璃 tint、描边、文字、chip、进度条各自有一套取值；压在海报 scrim 上的标题与简介保持恒白；Dock 的容器色、指示器着色、图标基础色随主题切换。
+深色不是简单反色。玻璃 tint、描边、文字、chip、进度条各自有一套取值；压在海报 scrim 上的标题与简介保持恒白；Dock 的容器色、指示器着色、图标基础色随主题切换。
 
-![Dock 演示 · 深色](docs/screenshots/dock-dark.gif)
+<p align="center"><img src="docs/screenshots/dock-dark.gif" width="46%"></p>
 
-| 跨栏拖动 | 单键按压 |
-|:---:|:---:|
-| ![深色拖动](docs/screenshots/dock-drag-dark-1.jpg) | ![深色按压](docs/screenshots/dock-drag-dark-2.jpg) |
+<p align="center">
+  <img src="docs/screenshots/dock-drag-dark-1.jpg" width="34%">
+  <img src="docs/screenshots/dock-drag-dark-2.jpg" width="34%">
+</p>
 
-| 首页 | 发现 · 剧集 | 发现 · 专题 |
-|:---:|:---:|:---:|
-| ![深色首页](docs/screenshots/dark-home.jpg) | ![深色发现](docs/screenshots/dark-discover.jpg) | ![深色专题](docs/screenshots/dark-topics.jpg) |
+<p align="center">
+  <img src="docs/screenshots/dark-home.jpg" width="32%">
+  <img src="docs/screenshots/dark-discover.jpg" width="32%">
+  <img src="docs/screenshots/dark-topics.jpg" width="32%">
+</p>
 
-| 发现 · 博客 | 排行榜 | 搜索 |
-|:---:|:---:|:---:|
-| ![深色博客](docs/screenshots/dark-blog.jpg) | ![深色排行榜](docs/screenshots/dark-rank.jpg) | ![深色搜索](docs/screenshots/dark-search.jpg) |
+<p align="center">
+  <img src="docs/screenshots/dark-blog.jpg" width="32%">
+  <img src="docs/screenshots/dark-rank.jpg" width="32%">
+  <img src="docs/screenshots/dark-search.jpg" width="32%">
+</p>
 
-| 详情页 | 评论区 | 我的 |
-|:---:|:---:|:---:|
-| ![深色详情](docs/screenshots/dark-detail.jpg) | ![深色评论](docs/screenshots/dark-comments.jpg) | ![深色我的](docs/screenshots/dark-mine.jpg) |
+<p align="center">
+  <img src="docs/screenshots/dark-detail.jpg" width="32%">
+  <img src="docs/screenshots/dark-comments.jpg" width="32%">
+  <img src="docs/screenshots/dark-mine.jpg" width="32%">
+</p>
 
-| 离线缓存 | 批量多选 | 设置 |
-|:---:|:---:|:---:|
-| ![深色缓存](docs/screenshots/dark-cache.jpg) | ![深色多选](docs/screenshots/dark-batch.jpg) | ![深色设置](docs/screenshots/dark-settings.jpg) |
+<p align="center">
+  <img src="docs/screenshots/dark-cache.jpg" width="32%">
+  <img src="docs/screenshots/dark-batch.jpg" width="32%">
+  <img src="docs/screenshots/dark-settings.jpg" width="32%">
+</p>
 
-| 关于 |
-|:---:|
-| ![深色关于](docs/screenshots/dark-about.jpg) |
+<p align="center">
+  <img src="docs/screenshots/dark-about.jpg" width="42%">
+</p>
 
 ## 账户与云同步
 
@@ -195,7 +207,7 @@ Huangguo Pure 是一个第三方黄果短剧客户端。界面全部用代码写
 
 ## 缓存自动清理
 
-装久了体积不能一路涨。应用自己管的三块内容都有上限：
+装久了体积不能一路涨。应用自己管的内容都有上限：
 
 | 内容 | 上限 / 策略 |
 |---|---|
@@ -236,16 +248,48 @@ Huangguo Pure 是一个第三方黄果短剧客户端。界面全部用代码写
 2. 缓存列表刷新只重画有变化的那一行，下载中不再整页闪。
 3. 新增启动时的缓存体检，清临时分片、限播放副本、收杂项缓存。
 
-## 构建与体积
+---
 
-工程默认开 R8（full mode）、资源裁剪、单 ABI（arm64-v8a）、语言裁剪（zh）。
+## 开发者技术细节
+
+上面是面向使用者的介绍。这一栏给想了解实现、或者想复刻这套界面的人看。
+
+### 玻璃效果怎么实现的
+
+页面层是纯 Java 原生 View，玻璃控件要采样「它身后」的内容做折射，但 Compose 的 `layerBackdrop` 采不到原生视图树。所以做法是：Java 侧把玻璃所在的矩形从原生视图树截成位图（静止 3 倍降采样、连续采样时 4 倍，30fps，自适应节流倍数 3），Compose 侧画进 `rememberCanvasBackdrop`，再交给 backdrop 库做 vibrancy、blur、lens 和色散。触摸、抬手惯性、切页、启动各有一段逐帧采样窗口；按在 Dock 上拖动时暂停采样，把主线程让给跟手动画。胶囊的位置、拉伸和速度都在绘制阶段读状态，不进 composition，否则每个 MOVE 事件都会重组整条 Dock 并重新 measure。
+
+播放器和弹层里的玻璃是另一套：Java 自研 `LiquidGlassDrawable`，用 BitmapMesh 做折射 + 三通道色散。
+
+### 播放内核
+
+Media3 / ExoPlayer 1.4.1，HLS 和 Progressive 都走。离线播放专门存 TS 而不是 MP4，是因为 MP4 的 moov 索引在文件末尾，配 `content://` 的 seek 在部分机型上会反复缓冲；TS 是流式容器，顺序读就能播。播放前会把 `content://` 复制到私有目录走 `file://`，FileDataSource 的 seek 更稳。
+
+### 本地存储
+
+SQLite，表结构到 v9：收藏、历史、点赞、缓存、评分、详情快照，外加一张每集文件路径表。缓存记录和真实文件可能脱节，所以探活同时看长度和首字节，删除时会把文件、路径记录、剧集记录三处一起清。
+
+### 网络与线路
+
+站点域名经常换，客户端内置一批线路，启动时从发布页抓最新域名，并发测速后按延迟排序。所有请求会依次尝试各线路，`invalid token` 不会被误当成线路挂了，会继续试下一条，全挂才清登录态。
+
+### 耗电与流畅度
+
+- 播放器进度 1 秒刷一次，值没变就不重画；进度落盘 10 秒一次
+- 极光背景自调度（66ms 一步），不用 `ValueAnimator`；窗口不可见、手指在屏上、列表滚动期间不重绘
+- 预载下一集有 20 秒节流和集号去重，避免每秒重复请求地址
+- 缓存列表刷新只通知变化的那一行，不整表重建
+- Dock 采样 30fps、连续采样降 4 倍
+
+### 体积控制
+
+工程默认开 R8（full mode）、资源裁剪、单 ABI（arm64-v8a）、语言只留 `zh`。`-assumenosideeffects` 删掉全部 `Log.*` 和 `System.out` / `printStackTrace`；排除 OkHttp 的 `publicsuffixes.gz`（那份表只服务 Cookie 域名匹配，本项目不用 Cookie）；排除 Kotlin `*.kotlin_builtins`（只有 `kotlin-reflect` 会读，本项目没有反射）。
+
+## 构建与体积
 
 | 项 | v1.2.1 | v1.3.0 | v1.3.1 |
 |---|---|---|---|
 | APK | 2,041,366 字节 | 2,048,338 字节 | 2,064,790 字节 |
 | 解压总量 | 3,640,097 字节 | 3,663,536 字节 | 未测 |
-
-体积控制主要靠这几项：`-assumenosideeffects` 删掉全部 `Log.*` 调用和 `System.out` / `printStackTrace`；排除 OkHttp 的 `publicsuffixes.gz`（那份表只服务 Cookie 域名匹配，本项目不用 Cookie）；排除 Kotlin `*.kotlin_builtins`（只有 `kotlin-reflect` 会读，本项目没有反射）；`resConfigs` 只留 `zh`。
 
 ## 技术栈
 
