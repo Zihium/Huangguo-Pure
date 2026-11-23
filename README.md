@@ -79,11 +79,11 @@ Huangguo Pure 是一个第三方黄果短剧客户端。界面全部用代码写
 
 竖屏横屏共用一套手势。竖屏画面居中，横屏拍的剧不会贴边裁切。
 
-![播放器 · 竖屏](docs/screenshots/light-player.jpg)
+![播放器 · 竖屏](docs/screenshots/player-portrait.png)
 
 横屏（点「全屏观看」或直接旋转手机）：
 
-![播放器 · 横屏](docs/screenshots/light-player-landscape.jpg)
+![播放器 · 横屏](docs/screenshots/player-landscape.jpg)
 
 「更多」从底部升起：
 
