@@ -38,17 +38,23 @@ public final class Api {
     public static final String RANK_RECOMMEND = "recommend";
     public static final String RANK_POTENTIAL = "potential";
 
-    /** 内置线路（发布页抓不到时的兜底；顺序即优先级） */
+    /** 内置线路（发布页抓不到时的兜底；顺序即优先级，按实测延迟排） */
     private static final String[] BUILTIN = {
+            "https://3cf1.gieijzmcp.cc",
+            "https://sz83.cqcbvbrwd.cc",
+            "https://bgskg.kplsifomz.cc",
+            "https://zv8c.zekpkeusp.cc",
             "https://3de302.gdzulcmu.cc",
+            "https://68c7e.aqkmowihz.cc",
             "https://0705.fvlelaqt.cc",
             "https://1bb4a2.ipycpknh.cc",
-            "https://huangguoai.com",
-            "https://huangguoai.ai",
             "https://57c68.zxszoix.cc",
             "https://57c68.zuxszoix.cc",
             "https://fy5x33.ipycpknh.cc",
-            "https://hgai24.com"
+            "https://hgai29.com",
+            "https://huangguoai.me",
+            "https://huangguoai.com",
+            "https://huangguoai.ai"
     };
 
     /** 运行期线路表 = 发布页同步到的新地址 + 内置兜底 */
@@ -97,6 +103,33 @@ public final class Api {
         // 用上次测速的结果先顶上最快的那条，等 syncMirrors 拿到新结果再换
         java.util.List<Mirror.Line> cached = lines();
         if (!cached.isEmpty() && cached.get(0).ms >= 0) host = cached.get(0).url;
+    }
+
+    /**
+     * 分享用的站点地址：优先用当前正在用的线路。
+     * huangguoai.com / huangguoai.ai 在国内打不开，不做分享链接。
+     */
+    public static String shareBase() {
+        String h = host;
+        if (h != null && !h.isEmpty()
+                && !h.contains("huangguoai.com") && !h.contains("huangguoai.ai")) {
+            return trimSlash(h);
+        }
+        for (String b : BUILTIN) {
+            if (!b.contains("huangguoai")) return trimSlash(b);
+        }
+        return trimSlash(h == null || h.isEmpty() ? BUILTIN[0] : h);
+    }
+
+    /** 剧集分享链接：{线路}/video/{id}/ —— 站点详情页就是这个路径 */
+    public static String videoUrl(long id) {
+        return shareBase() + "/video/" + id + "/";
+    }
+
+    private static String trimSlash(String s) {
+        if (s == null) return "";
+        while (s.endsWith("/")) s = s.substring(0, s.length() - 1);
+        return s;
     }
 
     /** 内置兜底线路（只读） */
@@ -334,6 +367,7 @@ public final class Api {
 
     /** 顺序打一遍线路表，命中返回 JSON，全挂返回 null */
     private static JSONObject tryAll(String path, String body) {
+        JSONObject tokenErr = null;
         for (String base : order()) {
             try (Response resp = CLIENT.newCall(build(base + path, body)).execute()) {
                 if (resp.body() == null) continue;
@@ -341,6 +375,12 @@ public final class Api {
                 if (text.isEmpty()) continue;
                 JSONObject o = new JSONObject(text);
                 if (o.has("data") || o.has("status")) {
+                    // 「invalid token」是账号态问题，不代表这条线路挂了：
+                    // 先记下来，继续试下一条，全部线路都这么说才判定 token 真失效
+                    if (isTokenError(o.optString("msg", ""))) {
+                        tokenErr = o;
+                        continue;
+                    }
                     remember(base);
                     return o;
                 }
@@ -348,7 +388,24 @@ public final class Api {
                 // 下一条线路
             }
         }
-        return null;
+        return tokenErr;
+    }
+
+    /** 服务端说 token 不认时的几种说法 */
+    static boolean isTokenError(String msg) {
+        if (msg == null) return false;
+        String m = msg.toLowerCase(java.util.Locale.US);
+        return m.contains("invalid token") || m.contains("unauthorized")
+                || m.contains("token expired") || m.contains("登录已过期")
+                || m.contains("请重新登录");
+    }
+
+    /** 统一把接口错误翻成人话；token 失效顺手清掉本地登录态 */
+    private static void handleError(JSONObject o, String fallback) {
+        String msg = o == null ? fallback : o.optString("msg", fallback);
+        if (isTokenError(msg)) {
+            Auth.invalidate();
+        }
     }
 
     private static void get(final String path, final Cb<JSONObject> cb) {
@@ -356,7 +413,12 @@ public final class Api {
             try {
                 JSONObject o = call(path, false);
                 if (o.optInt("status", 1) == 0) {
-                    fail(cb, o.optString("msg", "接口返回异常"));
+                    String msg = o.optString("msg", "接口返回异常");
+                    if (isTokenError(msg)) {
+                        Auth.invalidate();
+                        msg = "登录已过期，请重新登录";
+                    }
+                    fail(cb, msg);
                     return;
                 }
                 success(cb, dataOf(o));
@@ -371,7 +433,12 @@ public final class Api {
             try {
                 JSONObject o = call(path, true);
                 if (o.optInt("status", 1) == 0) {
-                    fail(cb, o.optString("msg", "接口返回异常"));
+                    String msg = o.optString("msg", "接口返回异常");
+                    if (isTokenError(msg)) {
+                        Auth.invalidate();
+                        msg = "登录已过期，请重新登录";
+                    }
+                    fail(cb, msg);
                     return;
                 }
                 success(cb, dataOf(o));

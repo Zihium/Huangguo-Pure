@@ -53,6 +53,10 @@ public class DetailActivity extends AppCompatActivity {
     private long videoId;
     private Models.Detail detail;
     private int selectedEp = 1;
+    /** 用户手动点过某一集：此时不再自动续播上次的进度 */
+    private boolean epPicked = false;
+    /** 上次看到的毫秒数（0 = 没有历史） */
+    private long resumeMs = 0L;
     private GridLayout epGrid;
     private LinearLayout bottomBar;
     private TextView playLabel;
@@ -73,7 +77,16 @@ public class DetailActivity extends AppCompatActivity {
     protected void onCreate(android.os.Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         videoId = getIntent().getLongExtra(EXTRA_ID, 0);
-        selectedEp = Math.max(1, getIntent().getIntExtra(EXTRA_EP, 1));
+        int wantEp = getIntent().getIntExtra(EXTRA_EP, 0);
+        selectedEp = Math.max(1, wantEp);
+        // 没明确指定集数：用上次看到的那一集 + 那个进度（续播）
+        if (videoId > 0) {
+            Store.History last = Store.get(this).historyOf(videoId);
+            if (last != null) {
+                resumeMs = Math.max(0L, last.positionMs);
+                if (wantEp <= 0 && last.ep > 0) selectedEp = last.ep;
+            }
+        }
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Ui.C_BG);
@@ -210,9 +223,15 @@ public class DetailActivity extends AppCompatActivity {
         playLabel = Ui.bold(this, "立即播放", 14f, Ui.onAmber());
         btn.addView(playLabel);
         btn.setOnClickListener(v -> {
-            if (detail != null) {
-                PlayerActivity.open(this, videoId, detail.info.title, selectedEp);
+            // 断网 / 详情没加载出来也能播：标题从详情、历史记录里依次找
+            String t = detail != null ? detail.info.title : "";
+            if (t == null || t.isEmpty()) {
+                Store.History h = Store.get(this).historyOf(videoId);
+                if (h != null && !h.title.isEmpty()) t = h.title;
             }
+            // 没手动选集 → 带上上次的进度，进播放器直接续播
+            long resume = (!epPicked && resumeMs > 3000) ? resumeMs : 0L;
+            PlayerActivity.open(this, videoId, t == null ? "" : t, selectedEp, resume);
         });
         LinearLayout.LayoutParams blp = Ui.lp(0, Ui.dp(this, 50));
         blp.weight = 1f;
@@ -238,6 +257,12 @@ public class DetailActivity extends AppCompatActivity {
                 Store.get(DetailActivity.this).saveDetailSnapshot(videoId, raw.toString());
                 Models.Detail d = Models.detail(raw);
                 detail = d;
+                // 历史里的集数可能超过最新集数（剧被删集）：夹回有效范围
+                int maxEp = d.info.epCount > 0 ? d.info.epCount : d.episodes.size();
+                if (maxEp > 0 && selectedEp > maxEp) {
+                    selectedEp = maxEp;
+                    resumeMs = 0L;
+                }
                 content.removeView(loading);
                 // 缓存集合必须在 render 之前就位：选集 chips 建的时候就要画缓存勾
                 cachedEps = Store.get(DetailActivity.this).cachedEps(videoId);
@@ -687,6 +712,8 @@ public class DetailActivity extends AppCompatActivity {
         downloading = true;
         dlDone = 0;
         dlTotal = list.size();
+        // 通知栏进度需要 Android 13+ 的 POST_NOTIFICATIONS 授权，一次就够
+        Downloads.requestPermission(this);
         dlStatus = Ui.text(this, "", 11f, Ui.C_AMBER);
         android.widget.Toast.makeText(this, "开始缓存 " + dlTotal + " 集", android.widget.Toast.LENGTH_SHORT).show();
         epTitleView.setText("缓存中 0/" + dlTotal);
@@ -709,26 +736,41 @@ public class DetailActivity extends AppCompatActivity {
         Api.playback(videoId, epNum, new Api.Cb<String>() {
             @Override
             public void ok(String url) {
+                final int allEp = detail.info.epCount > 0 ? detail.info.epCount
+                        : detail.episodes.size();
                 HlsDownloader.download(getApplicationContext(), url, detail.info.title,
-                        "第" + epNum + "集", new HlsDownloader.Cb() {
+                        "第" + epNum + "集", videoId, epNum, allEp,
+                        detail.info.title, detail.info.cover, new HlsDownloader.Cb() {
                             @Override
                             public void onProgress(int done, int total, String note) {
                             }
 
                             @Override
-                            public void onDone(String path) {
+                            public void onBytes(long bytes, long total, int segDone,
+                                                int segTotal, String note) {
+                                final int pct = total > 0
+                                        ? (int) Math.min(100, bytes * 100 / total) : 0;
+                                runOnUiThread(() -> {
+                                    if (downloading && epTitleView != null) {
+                                        epTitleView.setText("缓存中 " + idx + "/" + dlTotal
+                                                + "（第 " + epNum + " 集 " + pct + "%）");
+                                    }
+                                });
+                            }
+
+                            @Override
+                            public void onDone(String uri, long size) {
                                 Store.get(DetailActivity.this).cacheEpisode(videoId,
-                                        detail.info.title, detail.info.cover, epNum,
-                                        detail.info.epCount > 0 ? detail.info.epCount
-                                                : detail.episodes.size());
-                                // 记下这一集的本地文件：离线播放直接读它，不再走网络
-                                String name = path == null ? ""
-                                        : path.substring(path.lastIndexOf('/') + 1);
-                                String local = MediaSave.findDownloaded(
-                                        getApplicationContext(), detail.info.title, name);
-                                if (local == null) local = new java.io.File(path == null ? "" : path)
-                                        .getAbsolutePath();
-                                Store.get(DetailActivity.this).saveLocalFile(videoId, epNum, local);
+                                        detail.info.title, detail.info.cover, epNum, allEp);
+                                // uri 就是 MediaStore 的 content://（可直接播）
+                                String local = uri;
+                                if (local == null || local.isEmpty()) {
+                                    local = MediaSave.findDownloaded(
+                                            getApplicationContext(), detail.info.title,
+                                            "第" + epNum + "集.mp4");
+                                }
+                                Store.get(DetailActivity.this).saveLocalFile(videoId, epNum,
+                                        local, size);
                                 runOnUiThread(() -> {
                                     cachedEps = Store.get(DetailActivity.this).cachedEps(videoId);
                                     paintChip(epNum);
@@ -967,6 +1009,7 @@ public class DetailActivity extends AppCompatActivity {
             paintEpActions();
         } else {
             selectedEp = ep;
+            epPicked = true;
             renderEpisodes();
             updatePlayLabel();
             refreshComments();
@@ -1000,7 +1043,13 @@ public class DetailActivity extends AppCompatActivity {
     }
 
     private void updatePlayLabel() {
-        if (playLabel != null) playLabel.setText("立即播放 第 " + selectedEp + " 集");
+        if (playLabel == null) return;
+        if (!epPicked && resumeMs > 3000) {
+            playLabel.setText("继续播放 第 " + selectedEp + " 集 · "
+                    + com.huangguo.pure.Ui.hhmmss(resumeMs));
+        } else {
+            playLabel.setText("立即播放 第 " + selectedEp + " 集");
+        }
     }
 
     /** 跟随系统模式下系统切深浅色：原地重建本页，不回主界面 */

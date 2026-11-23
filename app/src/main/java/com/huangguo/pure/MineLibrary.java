@@ -48,11 +48,16 @@ public class MineLibrary extends FrameLayout {
         String meta = "";
         int ep;
         boolean hasNew;
+        /** 正在下载：行内显示进度条 + 速度 */
+        boolean downloading;
+        int percent;
+        String dlLine = "";
     }
 
     private final LinearLayout chipBar;
     private final TextView[] chips = new TextView[LABELS.length];
     private final FrameLayout clearAll;
+    private final TextView cancelBtn;
     private final RecyclerView rv;
     private final TextView empty;
     private final Adapter adapter = new Adapter();
@@ -111,6 +116,20 @@ public class MineLibrary extends FrameLayout {
         LinearLayout.LayoutParams calp = Ui.lp(Ui.dp(c, 34), Ui.dp(c, 34));
         calp.leftMargin = Ui.dp(c, 6);
         calp.rightMargin = Ui.dp(c, 14);   // 与屏幕右缘留出安全区
+
+        // 取消：删除键左边，点了退出多选（系统返回键同样退出）
+        TextView cancelSelect = Ui.text(c, "取消", 11.5f, Ui.C_SUB);
+        cancelSelect.setGravity(Gravity.CENTER);
+        cancelSelect.setPadding(Ui.dp(c, 10), 0, Ui.dp(c, 10), 0);
+        cancelSelect.setBackground(Ui.subtle(c, Ui.dp(c, 17)));
+        cancelSelect.setClickable(true);
+        cancelSelect.setOnClickListener(v -> exitSelect());
+        cancelBtn = cancelSelect;
+        cancelBtn.setVisibility(GONE);
+        LinearLayout.LayoutParams cnlp = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
+                Ui.dp(c, 34));
+        cnlp.leftMargin = Ui.dp(c, 6);
+        chipRow.addView(cancelBtn, cnlp);
         chipRow.addView(clearAll, calp);
 
         FrameLayout box = new FrameLayout(c);
@@ -144,30 +163,71 @@ public class MineLibrary extends FrameLayout {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.CENTER));
 
-        // 多选时由 RecyclerView 接管触摸：按住不放上下划过哪条就勾哪条
-        rv.addOnItemTouchListener(new RecyclerView.SimpleOnItemTouchListener() {
-            @Override
-            public boolean onInterceptTouchEvent(@NonNull RecyclerView r, @NonNull MotionEvent e) {
-                if (!selecting) return false;
-                switch (e.getActionMasked()) {
-                    case MotionEvent.ACTION_DOWN:
-                        lastToggled = -1;
-                        toggleAt(r, e.getX(), e.getY());
-                        return true;
-                    case MotionEvent.ACTION_MOVE:
-                        toggleAt(r, e.getX(), e.getY());
-                        return true;
-                    case MotionEvent.ACTION_UP:
-                    case MotionEvent.ACTION_CANCEL:
-                        lastToggled = -1;
-                        return true;
-                    default:
-                        return false;
-                }
-            }
-        });
-
+        // 多选不再拦截触摸：上下滑照常滚动列表，只有点在行上才勾选
         load(MODE_FAV);
+    }
+
+    // ------------------------------------------------------------------ 下载进度
+
+    private final Runnable dlTick = new Runnable() {
+        @Override
+        public void run() {
+            if (mode != MODE_CACHE) return;
+            refreshCacheItems();
+        }
+    };
+
+    /** 下载进度变化 / 下载完成：只更新有变化的行，避免整表重建带来的闪烁与掉帧 */
+    private void refreshCacheItems() {
+        if (selecting) {
+            // 多选中不重建列表：selected 存的是下标，重建会错位
+            adapter.notifyDataSetChanged();
+            return;
+        }
+        List<Item> fresh = new ArrayList<>();
+        fillCacheInto(fresh);
+        if (fresh.size() != items.size()) {
+            items.clear();
+            items.addAll(fresh);
+            adapter.notifyDataSetChanged();
+            empty.setVisibility(items.isEmpty() ? VISIBLE : GONE);
+            return;
+        }
+        for (int i = 0; i < fresh.size(); i++) {
+            Item old = items.get(i);
+            Item now = fresh.get(i);
+            if (old.id != now.id || old.kind != now.kind
+                    || !old.title.equals(now.title) || !old.meta.equals(now.meta)
+                    || old.downloading != now.downloading || old.percent != now.percent
+                    || !old.dlLine.equals(now.dlLine)) {
+                items.set(i, now);
+                adapter.notifyItemChanged(i);
+            }
+        }
+        empty.setVisibility(items.isEmpty() ? VISIBLE : GONE);
+    }
+
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        Downloads.addListener(dlTick);
+        downloadsHooked = true;
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        downloadsHooked = false;
+        Downloads.removeListener(dlTick);
+        super.onDetachedFromWindow();
+    }
+
+    private boolean downloadsHooked;
+
+    /** 宿主 Activity 按返回键时调用：多选中就只退出多选，返回 true 表示这次返回被消耗 */
+    public boolean cancelSelectionIfNeeded() {
+        if (!selecting) return false;
+        exitSelect();
+        return true;
     }
 
     // ------------------------------------------------------------------ 分段
@@ -267,6 +327,16 @@ public class MineLibrary extends FrameLayout {
 
     private void loadCache() {
         // 文件探活已由 MinePage.refresh() 在后台线程跑完；这里只读记录，先把列表画满
+        fillCacheItems();
+        finish("还没有离线缓存，去详情页选集下载");
+    }
+
+    private void fillCacheItems() {
+        items.clear();
+        fillCacheInto(items);
+    }
+
+    private void fillCacheInto(List<Item> out) {
         for (Store.Cached c : Store.get(getContext()).cachedList()) {
             Item it = new Item();
             it.kind = 40;
@@ -274,10 +344,51 @@ public class MineLibrary extends FrameLayout {
             it.title = c.title;
             it.cover = c.cover;
             it.ep = c.count();
-            it.meta = "已缓存 " + c.count() + " 集  ·  第 " + c.epsText() + " 集";
-            items.add(it);
+            StringBuilder meta = new StringBuilder();
+            meta.append("已缓存 ").append(c.count()).append(" 集  ·  第 ")
+                    .append(c.epsText()).append(" 集");
+            if (c.totalSize > 0) meta.append("  ·  ").append(Downloads.fmtBytes(c.totalSize));
+            it.meta = meta.toString();
+            Downloads.Task t = runningTaskOf(c.id);
+            if (t != null) {
+                it.downloading = true;
+                it.percent = t.percent();
+                it.dlLine = t.line();
+            }
+            out.add(it);
         }
-        finish("还没有离线缓存，去详情页选集下载");
+        // 还没缓存完第 1 集的新剧：也要在列表里看到进度，否则只能干等通知栏
+        for (Downloads.Task t : Downloads.active()) {
+            boolean found = false;
+            for (Item it : out) {
+                if (it.id == t.videoId) {
+                    found = true;
+                    break;
+                }
+            }
+            if (found) continue;
+            Item it = new Item();
+            it.kind = 40;
+            it.id = t.videoId;
+            it.title = t.title.isEmpty() ? t.series : t.title;
+            it.cover = t.cover;
+            it.ep = t.ep;
+            it.meta = "正在缓存第 " + t.ep + " 集";
+            it.downloading = true;
+            it.percent = t.percent();
+            it.dlLine = t.line();
+            out.add(it);
+        }
+    }
+
+    /** 这部剧当前是否有下载中的任务 */
+    private Downloads.Task runningTaskOf(long videoId) {
+        Downloads.Task best = null;
+        for (Downloads.Task t : Downloads.active()) {
+            if (t.videoId != videoId) continue;
+            if (best == null || t.ep > best.ep) best = t;
+        }
+        return best;
     }
 
     private void loadHistory() {
@@ -335,47 +446,58 @@ public class MineLibrary extends FrameLayout {
     }
 
     private void loadLikes() {
+        // 播放器点赞先写本地，这里先把本地那份铺出来：
+        // 没登录、没网、云端还没同步完，都不会再显示成「空」
+        final Set<Long> seen = new LinkedHashSet<>(Store.get(getContext()).likedVideoIds());
+        for (Long vid : seen) addLikedItem(vid);
+        if (seen.isEmpty()) {
+            empty.setText(Auth.loggedIn() ? "还没有喜欢的剧集，播放页点「点赞」"
+                    : "登录后可以查看账号里的喜欢");
+            empty.setVisibility(VISIBLE);
+        }
+        adapter.notifyDataSetChanged();
+
         if (!Auth.loggedIn()) {
-            finish("登录后可以查看账号里的喜欢");
             return;
         }
         Api.me(new Api.Cb<org.json.JSONObject>() {
             @Override
             public void ok(org.json.JSONObject data) {
-                final Models.Me me = Models.me(data);
-                if (me.likeVideoIds.isEmpty()) {
-                    finish("还没有喜欢的剧集，播放页点「喜欢」");
-                    return;
+                Models.Me me = Models.me(data);
+                for (Long vid : me.likeVideoIds) {
+                    if (seen.add(vid)) addLikedItem(vid);
                 }
-                // 用详情把标题 / 封面补齐（最多 20 部，避免一次性打太多接口）
-                int n = 0;
-                for (final Long vid : me.likeVideoIds) {
-                    if (n++ >= 20) break;
-                    Api.detail(vid, new Api.Cb<Models.Detail>() {
-                        @Override
-                        public void ok(Models.Detail d) {
-                            Item it = new Item();
-                            it.kind = 30;
-                            it.id = vid;
-                            it.title = d.info.title;
-                            it.cover = d.info.cover;
-                            it.meta = "已喜欢  ·  " + d.info.epText();
-                            it.hasNew = false;
-                            items.add(it);
-                            adapter.notifyDataSetChanged();
-                            empty.setVisibility(items.isEmpty() ? VISIBLE : GONE);
-                        }
-
-                        @Override
-                        public void err(String msg) {
-                        }
-                    });
-                }
+                adapter.notifyDataSetChanged();
+                if (items.isEmpty()) finish("还没有喜欢的剧集，播放页点「点赞」");
+                else empty.setVisibility(GONE);
             }
 
             @Override
             public void err(String msg) {
-                finish("喜欢列表拉取失败：" + msg);
+                if (items.isEmpty()) finish("喜欢列表拉取失败：" + msg);
+            }
+        });
+    }
+
+    /** 用详情补齐标题与封面（单条失败就跳过） */
+    private void addLikedItem(final long vid) {
+        Api.detail(vid, new Api.Cb<Models.Detail>() {
+            @Override
+            public void ok(Models.Detail d) {
+                Item it = new Item();
+                it.kind = 30;
+                it.id = vid;
+                it.title = d.info.title;
+                it.cover = d.info.cover;
+                it.meta = "已喜欢  ·  " + d.info.epText();
+                it.hasNew = false;
+                items.add(it);
+                adapter.notifyDataSetChanged();
+                empty.setVisibility(items.isEmpty() ? VISIBLE : GONE);
+            }
+
+            @Override
+            public void err(String msg) {
             }
         });
     }
@@ -395,6 +517,7 @@ public class MineLibrary extends FrameLayout {
         selected.clear();
         selected.add(pos);
         clearAll.setVisibility(VISIBLE);
+        cancelBtn.setVisibility(VISIBLE);
         adapter.notifyDataSetChanged();
     }
 
@@ -404,6 +527,7 @@ public class MineLibrary extends FrameLayout {
         if (swipeHost != null) swipeHost.setSwipeEnabled(true);
         selected.clear();
         clearAll.setVisibility(GONE);
+        cancelBtn.setVisibility(GONE);
         adapter.notifyDataSetChanged();
     }
 
@@ -416,10 +540,28 @@ public class MineLibrary extends FrameLayout {
         lastToggled = pos;
         if (!selected.remove(pos)) selected.add(pos);
         adapter.notifyItemChanged(pos);
-    }
-
-    private void confirmClear() {
+    }    private void confirmClear() {
         if (items.isEmpty()) return;
+
+        // 离线缓存：单部剧时给「取消 / 选集 / 全部删除」，可以只删某几集
+        if (mode == MODE_CACHE) {
+            Item target = null;
+            if (selected.size() == 1) {
+                Integer pos = selected.iterator().next();
+                if (pos != null && pos >= 0 && pos < items.size()) target = items.get(pos);
+            } else if (items.size() == 1) {
+                target = items.get(0);
+            }
+            if (target != null && target.kind == 40) {
+                final Item it = target;
+                CleanHelper.confirmCacheDelete(hostActivity(), it.id, it.title, () -> {
+                    exitSelect();
+                    load(mode);
+                });
+                return;
+            }
+        }
+
         final List<Integer> targets = new ArrayList<>();
         if (!selected.isEmpty()) targets.addAll(selected);
         else for (int i = 0; i < items.size(); i++) targets.add(i);
@@ -488,7 +630,8 @@ public class MineLibrary extends FrameLayout {
                 }
                 break;
             case 40:
-                store.removeCached(it.id);
+                // 连文件一起删（不只是删记录），和上面的「选集 / 全部删除」保持一致
+                CleanHelper.deleteAllEpisodes(getContext(), it.id);
                 break;
             default:
                 break;
@@ -514,6 +657,9 @@ public class MineLibrary extends FrameLayout {
             final TextView title;
             final TextView meta;
             final TextView mark;
+            final LinearLayout dlBox;
+            final MiniBar bar;
+            final TextView dlLine;
 
             H(LinearLayout row) {
                 super(row);
@@ -523,6 +669,9 @@ public class MineLibrary extends FrameLayout {
                 LinearLayout texts = (LinearLayout) left.getChildAt(1);
                 title = (TextView) texts.getChildAt(0);
                 meta = (TextView) texts.getChildAt(1);
+                dlBox = (LinearLayout) texts.getChildAt(2);
+                bar = (MiniBar) dlBox.getChildAt(0);
+                dlLine = (TextView) dlBox.getChildAt(1);
                 mark = (TextView) row.getChildAt(1);
             }
         }
@@ -536,7 +685,8 @@ public class MineLibrary extends FrameLayout {
             row.setBackground(new GlassDrawable(Ui.dp(c, 18)));
             row.setPadding(Ui.dp(c, 10), Ui.dp(c, 10), Ui.dp(c, 12), Ui.dp(c, 10));
             RecyclerView.LayoutParams rlp = new RecyclerView.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(c, 94));
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            row.setMinimumHeight(Ui.dp(c, 94));
             rlp.leftMargin = Ui.dp(c, 16);
             rlp.rightMargin = Ui.dp(c, 16);
             rlp.topMargin = Ui.dp(c, 8);
@@ -574,6 +724,25 @@ public class MineLibrary extends FrameLayout {
                     ViewGroup.LayoutParams.WRAP_CONTENT);
             mp.topMargin = Ui.dp(c, 5);
             texts.addView(meta, mp);
+
+            // 下载中：进度条 + 「12.4 MB / 56.8 MB · 1.8 MB/s」
+            LinearLayout dlBox = Ui.col(c);
+            dlBox.setVisibility(View.GONE);
+            LinearLayout.LayoutParams dlp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            dlp.topMargin = Ui.dp(c, 6);
+            texts.addView(dlBox, dlp);
+
+            MiniBar bar = new MiniBar(c);
+            dlBox.addView(bar, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(c, 4)));
+
+            TextView dlLine = Ui.text(c, "", 9.5f, Ui.C_AMBER);
+            dlLine.setSingleLine(true);
+            dlLine.setEllipsize(TextUtils.TruncateAt.END);
+            LinearLayout.LayoutParams dl2 = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            dl2.topMargin = Ui.dp(c, 3);
+            dlBox.addView(dlLine, dl2);
 
             // 右侧勾选圈（多选时显示）
             TextView mark = Ui.text(c, "○", 18f, Ui.C_DIM);
@@ -625,6 +794,14 @@ public class MineLibrary extends FrameLayout {
             }
             ImageLoader.load(h.cover, it.cover);
 
+            if (it.downloading) {
+                h.dlBox.setVisibility(View.VISIBLE);
+                h.bar.setProgress(it.percent);
+                h.dlLine.setText(it.dlLine);
+            } else {
+                h.dlBox.setVisibility(View.GONE);
+            }
+
             if (selecting) {
                 h.mark.setVisibility(View.VISIBLE);
                 boolean on = selected.contains(position);
@@ -638,6 +815,40 @@ public class MineLibrary extends FrameLayout {
         @Override
         public int getItemCount() {
             return items.size();
+        }
+    }
+
+    /** 细进度条：4dp 高，圆角背景 + 琥珀填充 */
+    static class MiniBar extends View {
+        private final android.graphics.Paint bgPaint = new android.graphics.Paint(
+                android.graphics.Paint.ANTI_ALIAS_FLAG);
+        private final android.graphics.Paint fgPaint = new android.graphics.Paint(
+                android.graphics.Paint.ANTI_ALIAS_FLAG);
+        private float ratio = 0f;
+
+        MiniBar(Context c) {
+            super(c);
+            bgPaint.setColor(0x1FFFFFFF);
+            fgPaint.setColor(Ui.C_AMBER);
+        }
+
+        void setProgress(int pct) {
+            float r = Math.max(0f, Math.min(100, pct)) / 100f;
+            if (Math.abs(r - ratio) < 0.001f) return;
+            ratio = r;
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(android.graphics.Canvas cv) {
+            float h = getHeight();
+            float w = getWidth();
+            float rad = h / 2f;
+            cv.drawRoundRect(0, 0, w, h, rad, rad, bgPaint);
+            if (ratio > 0f) {
+                float fw = Math.max(h, w * ratio);
+                cv.drawRoundRect(0, 0, Math.min(w, fw), h, rad, rad, fgPaint);
+            }
         }
     }
 }

@@ -118,8 +118,12 @@ public final class GlassPanel {
             btn.setBackground(Ui.stroke(Ui.chipFill(), Ui.chipStroke(), Ui.dp(c, 16), 1));
             btn.setClickable(true);
             btn.setOnClickListener(v -> {
-                close(overlayRef[0]);
-                if (action != null) action.run();
+                // 排到下一帧再关：当场 remove 会让本次 ACTION_UP 穿透到下层控件
+                final Runnable act2 = action;
+                v.post(() -> {
+                    close(overlayRef[0]);
+                    if (act2 != null) act2.run();
+                });
             });
             LinearLayout.LayoutParams bp = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
                     Ui.dp(c, 34));

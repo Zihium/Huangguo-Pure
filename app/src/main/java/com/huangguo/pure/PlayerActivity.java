@@ -16,12 +16,16 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.os.VibratorManager;
 import android.text.TextUtils;
 import android.util.Rational;
 import android.view.GestureDetector;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
+import android.view.TextureView;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
@@ -54,6 +58,8 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 
 import org.json.JSONObject;
 
+import java.io.File;
+import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -81,6 +87,15 @@ public class PlayerActivity extends Activity {
 
     public static void open(Context c, long id, String title, int ep) {
         open(c, id, title, ep, 0L);
+    }
+
+    /** 通知栏点击 / 外部跳转用：包一份可直接启动本页的 Intent */
+    public static Intent buildIntent(Context c, long id, String title, int ep) {
+        Intent i = new Intent(c, PlayerActivity.class);
+        i.putExtra(E_ID, id);
+        i.putExtra(E_TITLE, title);
+        i.putExtra(E_EP, ep);
+        return i;
     }
 
     public static void open(Context c, long id, String title, int ep, long startMs) {
@@ -230,7 +245,14 @@ public class PlayerActivity extends Activity {
             toggleControls();
         }
     };
-    private boolean swipeBlocked = false;   // 本次触摸禁止切集（倍速手势中）
+    private boolean swipeBlocked = false;
+    private boolean favAlignHooked = false;
+    private int localRetries = 0;
+    private boolean unlockHinted = false;
+    private FrameLayout shareLayer;
+    private TextureView nextPreview;
+    private TextureView prevPreview;
+    private boolean favAligned = false;
     private long lockGuardUntil = 0L;       // 解/上锁瞬间吞掉穿透的单击
     private boolean downInCenter = false;
 
@@ -258,6 +280,16 @@ public class PlayerActivity extends Activity {
     private static final int G_NONE = 0, G_SEEK = 1, G_SWIPE = 2;
     private float downX = 0f;
     private long startPos = 0L;
+    /** 记下 onPause 前是否在播，onResume 恢复 */
+    private boolean resumePlayOnResume = false;
+    /** 本地文件这一轮播不了：下一次 prepare 强制走在线 */
+    private boolean forceOnline = false;
+    /** 本地播放失败后只重找一次文件，避免死循环 */
+    private boolean localRetried = false;
+
+    private void logPlay(String msg) {
+        android.util.Log.i("HgPlayer", msg);
+    }
 
     /** 画幅：0 自适应 / 1 铺满 / 2 16:9 / 3 4:3 */
     private int displayMode = 0;
@@ -281,8 +313,21 @@ public class PlayerActivity extends Activity {
         super.onCreate(b);
         videoId = getIntent().getLongExtra(E_ID, 0);
         dramaTitle = getIntent().getStringExtra(E_TITLE);
-        ep = getIntent().getIntExtra(E_EP, 1);
+        ep = getIntent().getIntExtra(E_EP, 0);
         startMs = getIntent().getLongExtra(E_POS, 0L);
+        // 续播：调用方没指定集数就跟上次看的那一集走；同一集才带进度
+        if (videoId > 0) {
+            Store.History last = Store.get(this).historyOf(videoId);
+            if (last != null) {
+                if (ep <= 0) ep = Math.max(1, last.ep);
+                if (startMs <= 0 && last.ep == ep && last.positionMs > 3000) {
+                    startMs = last.positionMs;
+                }
+                // 剧名缺失时补上：本地文件是按「剧名目录」找的，没有名字就找不到文件
+                if (dramaTitle.isEmpty() && !last.title.isEmpty()) dramaTitle = last.title;
+            }
+        }
+        if (ep <= 0) ep = 1;
         streamUrl = getIntent().getStringExtra(E_STREAM);
         if (streamUrl == null) streamUrl = "";
         streamCover = getIntent().getStringExtra(E_COVER);
@@ -295,8 +340,9 @@ public class PlayerActivity extends Activity {
         root.setBackgroundColor(0xFF000000);
         setContentView(root);
 
+        // 起播门槛降到 0.8s（原来 1.5s）：缓存命中的集基本点开就出画面
         DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
-                .setBufferDurationsMs(60000, 180000, 1500, 3000)
+                .setBufferDurationsMs(30000, 120000, 800, 1500)
                 .build();
         mediaCache = buildMediaCache();
         cacheFactory = new CacheDataSource.Factory()
@@ -324,18 +370,26 @@ public class PlayerActivity extends Activity {
         player.addListener(new Player.Listener() {
             @Override
             public void onRenderedFirstFrame() {
+                logPlay("onRenderedFirstFrame");
                 revealAfterFirstFrame();
             }
 
             @Override
             public void onPlaybackStateChanged(int state) {
+                logPlay("onPlaybackStateChanged state=" + state + " pos="
+                        + (player != null ? player.getCurrentPosition() : -1));
                 if (state == Player.STATE_READY) {
                     preloadNext();
                     durationMs = (int) Math.max(0, player.getDuration());
                     if (timeTotal != null) timeTotal.setText(Ui.hhmmss(durationMs));
                     statusTip.setVisibility(View.GONE);
                     if (!restoredPosition && startMs > 0) {
-                        player.seekTo(startMs);
+                        long target = Math.min(startMs,
+                                durationMs > 0 ? durationMs - 1000L : startMs);
+                        if (target > 3000) {
+                            player.seekTo(target);
+                            flashTip("已续播到 " + Ui.hhmmss(target), 1500);
+                        }
                         restoredPosition = true;
                     }
                 } else if (state == Player.STATE_BUFFERING) {
@@ -366,17 +420,36 @@ public class PlayerActivity extends Activity {
 
             @Override
             public void onIsPlayingChanged(boolean playing) {
+                logPlay("onIsPlayingChanged=" + playing);
                 syncCenter();
                 scheduleHide();
             }
 
             @Override
             public void onPlayerError(@NonNull PlaybackException error) {
+                logPlay("onPlayerError playingLocal=" + playingLocal + " code="
+                        + error.getErrorCodeName() + " msg=" + error.getMessage());
                 if (playingLocal) {
                     playingLocal = false;
-                    Store.get(PlayerActivity.this).clearLocalFile(videoId, ep);
+                    // 记录里的 uri 打不开时，按剧名+集数再找一次：很多老记录存的是
+                    // 相对路径，文件其实还在 Download/Huangguo 里
+                    if (!localRetried) {
+                        localRetried = true;
+                        String again = MediaSave.findByEpisode(PlayerActivity.this, dramaTitle, ep);
+                        logPlay("retry local -> " + again);
+                        if (again != null && !again.equals(currentUrl)
+                                && Store.get(PlayerActivity.this).isFileAlive(again)) {
+                            Store.get(PlayerActivity.this).saveLocalFile(videoId, ep, again);
+                            startLocal(again);
+                            watchLocalPlayback(ep);
+                            return;
+                        }
+                    }
+                    // 不删本地记录：文件可能只是刚写完还没被系统索引，
+                    // 下一次进来还能用；这一轮强制走在线，避免反复用坏文件
+                    forceOnline = true;
                     statusTip.setVisibility(View.VISIBLE);
-                    statusTip.setText("缓存文件不可用，正在改为在线播放…");
+                    statusTip.setText("本地缓存暂不可用，正在改为在线播放…");
                     statusTip.setOnClickListener(null);
                     prepare();
                     return;
@@ -394,10 +467,17 @@ public class PlayerActivity extends Activity {
             synopsisText = "";
             refreshHotLine();
         }
+        // 进来先按本地库回填收藏 / 点赞状态，否则每次进来都是「未收藏」
+        if (videoId > 0) {
+            favorite = Store.get(this).isFavorite(Store.T_VIDEO, videoId);
+            liked = Store.get(this).isLiked(Store.videoLikeKind(videoId), videoId);
+        }
         syncFavorite(false);
         syncLike();
         prepare();
         startTicker();
+        // 进页面就先预取下一集，不等主视频 READY，滑动时缓存已经在了
+        root.postDelayed(this::preloadNext, 1200L);
         ui.removeCallbacks(rotTask);
         ui.postDelayed(rotTask, 60_000L);
     }
@@ -468,15 +548,16 @@ public class PlayerActivity extends Activity {
                 }
             }
         }
-        if (isLandscape() && boostTip != null
+        if (boostTip != null
                 && boostTip.getLayoutParams() instanceof FrameLayout.LayoutParams) {
             FrameLayout.LayoutParams bp =
                     (FrameLayout.LayoutParams) boostTip.getLayoutParams();
-            int bpTop = top + Ui.dp(this, 12);
-            if (bp.gravity != (Gravity.TOP | Gravity.CENTER_HORIZONTAL)
-                    || bp.topMargin != bpTop) {
-                bp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-                bp.topMargin = bpTop;
+            int bpBottom = Ui.dp(this, isLandscape() ? 78 : 132) + insetBottom;
+            if (bp.gravity != (Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL)
+                    || bp.bottomMargin != bpBottom) {
+                bp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+                bp.bottomMargin = bpBottom;
+                bp.topMargin = 0;
                 boostTip.setLayoutParams(bp);
             }
         }
@@ -517,6 +598,10 @@ public class PlayerActivity extends Activity {
         panelOpen = false;
         moreLayer = null;
         moreHolder = null;
+        shareLayer = null;
+        nextPreview = null;
+        prevPreview = null;
+        favAligned = false;
         panelLayer = null;
         speedPop = null;
         centerWrap = null;
@@ -533,6 +618,7 @@ public class PlayerActivity extends Activity {
 
         buildStatusTip();
         buildMoreSheet();
+        buildShareSheet();
         buildPanel();
         buildChoiceSheet();
         buildDownloadSheet();
@@ -567,8 +653,13 @@ public class PlayerActivity extends Activity {
             videoHost.setLayoutParams(hlp);
         }
 
-        int pw = videoHost.getWidth();
-        int ph = videoHost.getHeight();
+        // 用屏幕尺寸推算可用区域：setLayoutParams 之后 getHeight() 还是旧值，
+        // 切回「自适应」时会拿错高度，看起来像没生效
+        int pw = root.getWidth() > 0 ? root.getWidth()
+                : getResources().getDisplayMetrics().widthPixels;
+        int fullH = root.getHeight() > 0 ? root.getHeight()
+                : getResources().getDisplayMetrics().heightPixels;
+        int ph = Math.max(Ui.dp(this, 120), fullH - top - bottom);
         if (pw <= 0 || ph <= 0) return;
         if (fillMode) {
             // 铺满全屏 = 等比放大到铺满整屏，超出部分裁掉（不拉伸变形）
@@ -640,6 +731,12 @@ public class PlayerActivity extends Activity {
             return;
         }
 
+        // 竖屏「铺满全屏」留下的 scale 会带进横屏，切回自适应前先复位
+        if (Math.abs(videoView.getScaleX() - 1f) > 0.001f) {
+            videoView.setScaleX(1f);
+            videoView.setScaleY(1f);
+        }
+
         FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) videoView.getLayoutParams();
         if (displayMode == 1) {
             lp.width = ViewGroup.LayoutParams.MATCH_PARENT;
@@ -676,9 +773,15 @@ public class PlayerActivity extends Activity {
             wide = videoAspect > 1.02f;
         }
         int before = fullRow.getVisibility();
-        fullRow.setVisibility(wide ? View.VISIBLE : View.GONE);
-        if (wide && before != View.VISIBLE) {
+        if (!wide) {
+            favAligned = false;
+            fullRow.setVisibility(View.GONE);
+        } else if (!favAligned) {
+            // 位置还没算出来就先别显示，否则会先出现在底部再跳上去
+            fullRow.setVisibility(View.INVISIBLE);
             fullRow.post(this::alignFullRowToFav);
+        } else if (before != View.VISIBLE) {
+            fullRow.setVisibility(View.VISIBLE);
         }
     }
 
@@ -709,22 +812,40 @@ public class PlayerActivity extends Activity {
                     return;
                 }
                 String series = dramaTitle == null || dramaTitle.isEmpty() ? "未命名" : dramaTitle;
+                Downloads.requestPermission(PlayerActivity.this);
                 HlsDownloader.download(PlayerActivity.this, url, series,
-                        "第" + targetEp + "集.mp4", new HlsDownloader.Cb() {
+                        "第" + targetEp + "集.mp4", videoId, targetEp, epCount,
+                        dramaTitle, cover, new HlsDownloader.Cb() {
                             @Override
                             public void onProgress(int done, int total, String note) {
-                                runOnUiThread(() -> flashTip("下载中 " + done + "/" + total, 1200));
                             }
 
                             @Override
-                            public void onDone(String path) {
+                            public void onBytes(long bytes, long total, int segDone,
+                                                int segTotal, String note) {
+                                int pct = total > 0
+                                        ? (int) Math.min(100, bytes * 100 / total) : 0;
+                                runOnUiThread(() -> {
+                                    if (downloading) {
+                                        flashTip("下载中 " + pct + "%  "
+                                                + Downloads.fmtBytes(bytes), 1200);
+                                    }
+                                });
+                            }
+
+                            @Override
+                            public void onDone(String uri, long size) {
                                 downloading = false;
-                                if (path != null && !path.isEmpty()) {
+                                if (uri != null && !uri.isEmpty()) {
+                                    Store.get(PlayerActivity.this).cacheEpisode(videoId,
+                                            dramaTitle, cover, targetEp,
+                                            epCount > 0 ? epCount : targetEp);
                                     Store.get(PlayerActivity.this)
-                                            .saveLocalFile(videoId, targetEp, path);
+                                            .saveLocalFile(videoId, targetEp, uri, size);
                                 }
                                 runOnUiThread(() -> flashTip(
-                                        "第 " + targetEp + " 集已保存到本地", 1800));
+                                        "第 " + targetEp + " 集已缓存 · "
+                                                + Downloads.fmtBytes(size), 2000));
                             }
 
                             @Override
@@ -936,13 +1057,32 @@ public class PlayerActivity extends Activity {
             startStream(streamUrl);
             return;
         }
-        String localUri = Store.get(this).localFile(videoId, targetEp);
-        if (localUri != null && !localUri.isEmpty()
-                && !Store.get(this).isFileAlive(localUri)) {
-            Store.get(this).clearLocalFile(videoId, targetEp);
-            localUri = null;
-            flashTip("缓存文件已丢失，改为在线播放", 1800);
+        String stored = Store.get(this).localFile(videoId, targetEp);
+        String localUri = null;
+        if (!forceOnline) {
+            localUri = MediaSave.resolvePlayable(this, stored);
+            boolean alive = localUri != null && !localUri.isEmpty()
+                    && Store.get(this).isFileAlive(localUri);
+            logPlay("prepare ep=" + targetEp + " stored=" + stored + " resolved=" + localUri
+                    + " alive=" + alive);
+            if (!alive) {
+                // 记录里的路径失效（老版本存的是相对路径、或重名副本被删）：按剧名+集数重找
+                String found = MediaSave.findByEpisode(this, dramaTitle, targetEp);
+                logPlay("prepare findByEpisode -> " + found);
+                if (found != null && Store.get(this).isFileAlive(found)) {
+                    localUri = found;
+                    Store.get(this).saveLocalFile(videoId, targetEp, found);
+                } else {
+                    localUri = null;
+                }
+            }
+            if (localUri == null && stored != null && !stored.isEmpty()) {
+                // 记录彻底失效才清，避免每次进来都拿一条死路径
+                Store.get(this).clearLocalFile(videoId, targetEp);
+                flashTip("本地缓存不可用，改用在线播放", 1800);
+            }
         }
+        forceOnline = false;
         if (localUri != null && !localUri.isEmpty()) {
             statusTip.setVisibility(View.GONE);
             startLocal(localUri);
@@ -965,12 +1105,16 @@ public class PlayerActivity extends Activity {
 
             @Override
             public void err(String msg) {
-                String fallback = Store.get(PlayerActivity.this).localFile(videoId, targetEp);
-                if (fallback == null || fallback.isEmpty()) {
-                    fallback = MediaSave.findDownloaded(PlayerActivity.this,
-                            dramaTitle == null ? "" : dramaTitle, "第" + targetEp + "集.mp4");
+                // 网络拿不到地址：能读本地就读本地（飞行模式 / 弱网下的主要出路）
+                String fallback = MediaSave.resolvePlayable(PlayerActivity.this,
+                        Store.get(PlayerActivity.this).localFile(videoId, targetEp));
+                if (fallback == null || fallback.isEmpty()
+                        || !Store.get(PlayerActivity.this).isFileAlive(fallback)) {
+                    fallback = MediaSave.findByEpisode(PlayerActivity.this, dramaTitle, targetEp);
+                    logPlay("playback err, findByEpisode -> " + fallback);
                 }
-                if (fallback != null && !fallback.isEmpty()) {
+                if (fallback != null && !fallback.isEmpty()
+                        && Store.get(PlayerActivity.this).isFileAlive(fallback)) {
                     Store.get(PlayerActivity.this).saveLocalFile(videoId, targetEp, fallback);
                     statusTip.setVisibility(View.GONE);
                     startLocal(fallback);
@@ -995,26 +1139,109 @@ public class PlayerActivity extends Activity {
         }
     }
 
+    /** content:// 复制到私有 cache 目录，返回 file:// 绝对路径；失败返回 null */
+    private String ensureFileUri(String uri) {
+        try {
+            android.net.Uri u = android.net.Uri.parse(uri);
+            File dir = new File(getCacheDir(), "local_play");
+            if (!dir.exists()) dir.mkdirs();
+            // 文件名用媒体 id：id 唯一，重下后 id 变、名字跟着变，不会复用旧文件
+            String name = "m" + (u.getLastPathSegment() == null ? "x" : u.getLastPathSegment());
+            File out = new File(dir, name);
+            if (out.exists() && out.length() > 0) {
+                logPlay("ensureFileUri hit cache " + out.getAbsolutePath());
+                return out.getAbsolutePath();
+            }
+            try (InputStream in = getContentResolver().openInputStream(u);
+                 java.io.FileOutputStream fos = new java.io.FileOutputStream(out)) {
+                if (in == null) return null;
+                byte[] buf = new byte[64 * 1024];
+                int n;
+                while ((n = in.read(buf)) > 0) fos.write(buf, 0, n);
+            }
+            if (out.length() > 0) {
+                logPlay("ensureFileUri copied " + out.length() + " -> " + out.getAbsolutePath());
+                return out.getAbsolutePath();
+            }
+            out.delete();
+            return null;
+        } catch (Throwable t) {
+            logPlay("ensureFileUri failed: " + t);
+            return null;
+        }
+    }
+
+    /**
+     * 本地文件起播看门狗：只做「超时提示」，不再自动切在线。
+     * 大文件（几百 MB）读 moov 慢几秒是正常的，自动切在线在没网时等于直接播不了。
+     */
     private void watchLocalPlayback(final int targetEp) {
         ui.postDelayed(() -> {
             if (!playingLocal || player == null) return;
             if (ep != targetEp) return;
-            if (player.getPlaybackState() == Player.STATE_ENDED) return;
-            if (player.getCurrentPosition() >= 400) return;
-            playingLocal = false;
-            player.stop();
-            Store.get(this).clearLocalFile(videoId, targetEp);
+            int st = player.getPlaybackState();
+            if (st == Player.STATE_ENDED || st == Player.STATE_READY) return;
+            if (player.getCurrentPosition() > 0 || player.isPlaying()) return;
+            logPlay("local still not playing after 12s, state=" + st
+                    + " isTs=" + MediaSave.isTs(PlayerActivity.this, currentUrl));
             statusTip.setVisibility(View.VISIBLE);
-            statusTip.setText("本地缓存无法播放，正在改为在线播放…");
-            statusTip.setOnClickListener(null);
-            prepare();
-        }, 4200L);
+            if (!MediaSave.isTs(this, currentUrl)) {
+                // 老版本下的是「先视频后音频」remux 出来的 mp4，音视频时间戳交错已坏，
+                // 播到几十秒就卡死。只能删掉重新缓存（新版存 TS，不会有这个问题）
+                statusTip.setText("这是旧格式缓存，无法正常播放。点此删除后重新缓存");
+                statusTip.setOnClickListener(v -> {
+                    statusTip.setVisibility(View.GONE);
+                    Store.get(PlayerActivity.this).removeCachedEpisodes(videoId,
+                            java.util.Collections.singletonList(targetEp));
+                    String local = Store.get(PlayerActivity.this).localFile(videoId, targetEp);
+                    MediaSave.delete(PlayerActivity.this, local);
+                    clearLocalPlayCopy();
+                    forceOnline = true;
+                    prepare();
+                });
+            } else {
+                statusTip.setText("本地文件加载较慢，点此重试");
+                statusTip.setOnClickListener(v -> {
+                    statusTip.setVisibility(View.GONE);
+                    String again = MediaSave.findByEpisode(PlayerActivity.this, dramaTitle, targetEp);
+                    startLocal(again != null ? again : currentUrl);
+                    watchLocalPlayback(targetEp);
+                });
+            }
+        }, 12000L);
+    }
+
+    /** 清掉 content:// 复制到私有目录的播放副本 */
+    private void clearLocalPlayCopy() {
+        try {
+            File dir = new File(getCacheDir(), "local_play");
+            File[] fs = dir.listFiles();
+            if (fs == null) return;
+            for (File f : fs) f.delete();
+        } catch (Throwable ignored) {
+        }
     }
 
     private void startLocal(String uri) {
         currentUrl = uri;
         playingLocal = true;
         durationMs = 0;
+        localRetried = false;
+        logPlay("startLocal " + uri);
+        // 下载器给的是裸路径时 MediaItem.fromUri 会解析失败，统一转成 file://
+        if (uri != null && !uri.contains("://")) {
+            uri = android.net.Uri.fromFile(new java.io.File(uri)).toString();
+            currentUrl = uri;
+        }
+        // content:// 的 seek 在部分机型上不可靠（mp4 的 moov 在末尾时会反复缓冲、
+        // 卡在第一帧）。先复制到私有目录走 file://，FileDataSource 的 seek 是稳的。
+        if (uri != null && uri.startsWith("content://")) {
+            String fileUri = ensureFileUri(uri);
+            if (fileUri != null) {
+                uri = fileUri;
+                currentUrl = uri;
+            }
+        }
         try {
             androidx.media3.exoplayer.source.MediaSource ms =
                     new androidx.media3.exoplayer.source.ProgressiveMediaSource.Factory(
@@ -1027,6 +1254,7 @@ public class PlayerActivity extends Activity {
         player.setPlaybackSpeed(boostLocked ? boostSpeed : speed);
         player.prepare();
         player.setPlayWhenReady(true);
+        player.play();
     }
 
     private void startStream(String url) {
@@ -1046,6 +1274,10 @@ public class PlayerActivity extends Activity {
         if (cardPrev != null) cardPrev.setTag(null);
         final String prevUrl = currentUrl;
         if (nextLoader != null) {
+            try {
+                if (nextPreview != null) nextLoader.clearVideoTextureView(nextPreview);
+            } catch (Throwable ignored) {
+            }
             nextLoader.release();
             nextLoader = null;
             nextPreppedUrl = "";
@@ -1059,7 +1291,8 @@ public class PlayerActivity extends Activity {
         refreshHotLine();
         loadHeatComment();
         prepare();
-        ui.postDelayed(() -> evictPrevious(prevUrl), 1200L);
+        // 上一集缓存别急着删：刚切走就删，回看又要重新缓冲
+        ui.postDelayed(() -> evictPrevious(prevUrl), 15000L);
     }
 
     private void playPrev() {
@@ -1112,18 +1345,24 @@ public class PlayerActivity extends Activity {
 
     private void syncCenter() {
         if (centerBtn == null || player == null) return;
-        centerBtn.setImageResource(player.isPlaying()
-                ? R.drawable.ic_pause : R.drawable.ic_play);
-        boolean show = !player.isPlaying();
-        if (centerWrap != null) centerWrap.setVisibility(show ? View.VISIBLE : View.GONE);
+        // 只有「加载完成且被真正暂停」才显示播放按钮：
+        // 刚进页面缓冲中 / 双击快进时 isPlaying 也是 false，别把播放键糊在画面上
+        boolean ready = player.getPlaybackState() == Player.STATE_READY
+                || player.getPlaybackState() == Player.STATE_ENDED;
+        boolean paused = ready && !player.getPlayWhenReady();
+        centerBtn.setImageResource(paused ? R.drawable.ic_play : R.drawable.ic_pause);
+        if (centerWrap != null) centerWrap.setVisibility(paused ? View.VISIBLE : View.GONE);
     }
 
     private void setCenter(float alpha, int ms) {
         if (centerWrap == null) return;
         centerWrap.animate().alpha(alpha).setDuration(ms)
                 .withEndAction(() -> {
-                    boolean show = player != null && !player.isPlaying();
-                    centerWrap.setVisibility(alpha > 0f && show ? View.VISIBLE : View.GONE);
+                    boolean ready = player != null
+                            && (player.getPlaybackState() == Player.STATE_READY
+                            || player.getPlaybackState() == Player.STATE_ENDED);
+                    boolean paused = ready && !player.getPlayWhenReady();
+                    centerWrap.setVisibility(alpha > 0f && paused ? View.VISIBLE : View.GONE);
                 })
                 .start();
     }
@@ -1169,10 +1408,20 @@ public class PlayerActivity extends Activity {
         return 0;
     }
 
+    /** 已预载的集号：同一集不重复发地址请求 / 重复建播放器 */
+    private int nextPreppedEp = -1;
+    private long lastPreloadAt = 0L;
+
     private void preloadNext() {
         final int nextEp = nextEpNumber();
         if (nextEp <= 0 || cacheFactory == null) return;
         if (downloading) return;
+        // ticker 每秒都会喊一次：已经预载过就直接返回，别再发网络请求、别再建播放器
+        if (nextPreppedEp == nextEp && nextLoader != null) return;
+        long now = SystemClock.uptimeMillis();
+        if (now - lastPreloadAt < 20_000L) return;
+        lastPreloadAt = now;
+        nextPreppedEp = nextEp;
         Api.playback(videoId, nextEp, new Api.Cb<String>() {
             @Override
             public void ok(String url) {
@@ -1191,15 +1440,50 @@ public class PlayerActivity extends Activity {
                             .setMediaSourceFactory(new DefaultMediaSourceFactory(cacheFactory))
                             .build();
                     nextLoader.setMediaItem(MediaItem.fromUri(url));
+                    // 提前解码：滑动时看到的是真画面，不是静帧
+                    if (nextPreview != null) {
+                        nextLoader.setVideoTextureView(nextPreview);
+                    }
+                    nextLoader.setVolume(0f);
                     nextLoader.prepare();
+                    nextLoader.setPlayWhenReady(true);
+                    nextLoader.addListener(new Player.Listener() {
+                        @Override
+                        public void onVideoSizeChanged(@NonNull VideoSize vs) {
+                            fitPreview(nextPreview, vs.width, vs.height);
+                        }
+
+                        @Override
+                        public void onRenderedFirstFrame() {
+                            // 首帧已经解码到预览层了，暂停下来：画面留着，不再吃解码器与电量
+                            if (nextLoader != null) nextLoader.pause();
+                        }
+                    });
                 } catch (Throwable ignored) {
                 }
             }
 
             @Override
             public void err(String msg) {
+                // 这一集没拿到地址：允许 20 秒后再试
+                nextPreppedEp = -1;
             }
         });
+    }
+
+    /** 预览画面的 TextureView 按视频比例铺满（CENTER_CROP），避免拉伸 */
+    private void fitPreview(TextureView tv, int vw, int vh) {
+        if (tv == null || vw <= 0 || vh <= 0) return;
+        int w = tv.getWidth();
+        int h = tv.getHeight();
+        if (w <= 0 || h <= 0) return;
+        float scale = Math.max(w / (float) vw, h / (float) vh);
+        float dx = (w - vw * scale) / 2f;
+        float dy = (h - vh * scale) / 2f;
+        android.graphics.Matrix m = new android.graphics.Matrix();
+        m.setScale(scale, scale);
+        m.postTranslate(dx, dy);
+        tv.setTransform(m);
     }
 
     private void evictPrevious(String prevUrl) {
@@ -1221,6 +1505,14 @@ public class PlayerActivity extends Activity {
             @Override
             public void run() {
                 if (player != null) {
+                    if (tick % 3 == 0) {
+                        logPlay("tick pos=" + player.getCurrentPosition()
+                                + " state=" + player.getPlaybackState()
+                                + " playing=" + player.isPlaying()
+                                + " pwr=" + player.getPlayWhenReady()
+                                + " speed=" + player.getPlaybackParameters().speed
+                                + " buffered=" + player.getBufferedPercentage());
+                    }
                     long pos = player.getCurrentPosition();
                     if (durationMs <= 0) durationMs = (int) Math.max(0, player.getDuration());
                     if (!dragging && durationMs > 0 && seek != null) {
@@ -1313,7 +1605,7 @@ public class PlayerActivity extends Activity {
             toggleLock();
             return;
         }
-        if (isLandscape() && !moreOpen && !panelOpen && !downloadOpen) {
+        if (inLandscapeNow() && !moreOpen && !panelOpen && !downloadOpen) {
             setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
             return;
         }
@@ -1336,11 +1628,47 @@ public class PlayerActivity extends Activity {
         super.onBackPressed();
     }
 
+    /**
+     * 顶栏返回键：横屏先退回竖屏（和系统返回键一致），竖屏才真正退出到详情。
+     */
+    private void backOneStep() {
+        if (inLandscapeNow()) {
+            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+            return;
+        }
+        saveHistory();
+        finish();
+    }
+
+    /** 当前是否真的横着：配置 + 屏幕旋转两个来源都看一眼，避免刚旋屏时配置还没更新 */
+    private boolean inLandscapeNow() {
+        if (isLandscape()) return true;
+        try {
+            int rot = getWindowManager().getDefaultDisplay().getRotation();
+            return rot == android.view.Surface.ROTATION_90
+                    || rot == android.view.Surface.ROTATION_270;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     @Override
     protected void onPause() {
         super.onPause();
         saveHistory();
+        resumePlayOnResume = player != null && player.isPlaying();
         if (player != null && !isInPictureInPictureMode()) player.pause();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // 从详情页 / 后台回来继续播：onPause 会暂停，回来不恢复就一直是「暂停」状态
+        if (resumePlayOnResume && player != null) {
+            resumePlayOnResume = false;
+            player.play();
+        }
+        syncCenter();
     }
 
     @Override
@@ -1426,8 +1754,12 @@ public class PlayerActivity extends Activity {
                 Ui.dp(this, 54), Ui.dp(this, 54));
         lp.gravity = Gravity.CENTER;
         wrap.addView(centerBtn, lp);
-        // 播放中不显示中间按键（切横竖屏重建时也不会闪出来）
-        wrap.setVisibility(playing ? View.GONE : View.VISIBLE);
+        // 刚进页面还没起播：先不显示三角，等真正被暂停（或用户点暂停）再出现
+        boolean ready = player != null
+                && (player.getPlaybackState() == Player.STATE_READY
+                || player.getPlaybackState() == Player.STATE_ENDED);
+        boolean paused = ready && !player.getPlayWhenReady();
+        wrap.setVisibility(paused ? View.VISIBLE : View.GONE);
         return wrap;
     }
 
@@ -1495,14 +1827,9 @@ public class PlayerActivity extends Activity {
         boostTip.setVisibility(View.GONE);
         FrameLayout.LayoutParams btp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        if (isLandscape()) {
-            // 横屏：与顶栏同一行，贴在系统状态栏下方
-            btp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-            btp.topMargin = (insetTopStable > 0 ? insetTopStable : insetTop) + Ui.dp(this, 12);
-        } else {
-            btp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-            btp.topMargin = Ui.dp(this, 120);
-        }
+        // 两种朝向都贴在进度条上方一点点：横屏底栏矮，竖屏底栏高
+        btp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+        btp.bottomMargin = Ui.dp(this, isLandscape() ? 78 : 132) + insetBottom;
         root.addView(boostTip, btp);
         boostTip.bringToFront();
     }
@@ -1535,9 +1862,9 @@ public class PlayerActivity extends Activity {
         // 上下滑切集用的预览层：拖到一半就能看到下一集/上一集的画面
         page.setClipChildren(false);
         stage.setClipChildren(false);
-        cardNext = buildSwipeCard();
+        cardNext = buildSwipeCard(true);
         cardNext.setVisibility(View.INVISIBLE);
-        cardPrev = buildSwipeCard();
+        cardPrev = buildSwipeCard(false);
         cardPrev.setVisibility(View.INVISIBLE);
         page.addView(cardNext, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -1554,10 +1881,8 @@ public class PlayerActivity extends Activity {
         tlp.gravity = Gravity.TOP;
         page.addView(topBar, tlp);
 
-        topBar.addView(iconHit(R.drawable.ic_back, 22, () -> {
-            saveHistory();
-            finish();
-        }), Ui.lp(Ui.dp(this, 40), Ui.dp(this, 40)));
+        topBar.addView(iconHit(R.drawable.ic_back, 22, this::backOneStep),
+                Ui.lp(Ui.dp(this, 40), Ui.dp(this, 40)));
 
         epLabel = Ui.bold(this, "第 " + ep + " 集", 15f, 0xFFFFFFFF);
         epLabel.setSingleLine(true);
@@ -1604,7 +1929,7 @@ public class PlayerActivity extends Activity {
         ImageView shareIcon = new ImageView(this);
         TextView shareText = new TextView(this);
         sideCol.addView(sideAction(shareIcon, shareText, R.drawable.ic_share_arrow, "分享",
-                this::systemShare));
+                this::showShareSheet));
 
         // ③ 底部信息 + 控制
         bottomBar = Ui.col(this);
@@ -1645,8 +1970,9 @@ public class PlayerActivity extends Activity {
         titleRow.setGravity(Gravity.CENTER_VERTICAL);
         titleRow.setClickable(true);
         titleRow.setOnClickListener(v -> openDramaDetail());
+        // 固定行高：标题文字晚到时底栏高度不会变，整条底栏就不会往上跳
         bottomBar.addView(titleRow, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
+                Ui.dp(this, 24)));
 
         titleLine = Ui.bold(this, dramaTitle == null || dramaTitle.isEmpty()
                 ? "未命名" : dramaTitle, 17f, 0xFFFFFFFF);
@@ -1666,8 +1992,9 @@ public class PlayerActivity extends Activity {
 
         LinearLayout hotRow = Ui.row(this);
         hotRow.setGravity(Gravity.CENTER_VERTICAL);
+        // 同样固定高度：简介/热评是异步回来的，空行也要占位，否则底栏会「长高」上移
         LinearLayout.LayoutParams hrp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
+                Ui.dp(this, 18));
         hrp.topMargin = Ui.dp(this, 6);
         bottomBar.addView(hotRow, hrp);
 
@@ -1724,6 +2051,9 @@ public class PlayerActivity extends Activity {
         timeTotal.setVisibility(View.GONE);
         barRow.addView(timeNow);
         barRow.addView(timeTotal);
+
+        // 建完就先按当前数据填一遍简介行：文字到位不该改变底栏高度
+        refreshHotLine();
     }
 
     private LinearLayout sideAction(ImageView icon, TextView label, int res, String text,
@@ -1765,7 +2095,13 @@ public class PlayerActivity extends Activity {
         }
         // 「全屏观看」按收藏项真实位置对齐，并且永远跟着 stage 一起滑
         if (fullRow != null && sideCol != null) {
-            root.post(() -> alignFullRowToFav());
+            if (!favAlignHooked) {
+                favAlignHooked = true;
+                // 每次 sideCol 布局完成都重算一次：换机型、换文案、切集都不会再错位
+                sideCol.addOnLayoutChangeListener(
+                        (v, l, t, r, b, ol, ot, or2, ob) -> alignFullRowToFav());
+            }
+            root.post(this::alignFullRowToFav);
         }
     }
 
@@ -1780,7 +2116,10 @@ public class PlayerActivity extends Activity {
         fav.getLocationInWindow(a);
         fullRow.getLocationInWindow(b);
         float dy = (a[1] + fav.getHeight() / 2f) - (b[1] + fullRow.getHeight() / 2f);
+        // 误差 1px 内不动：位置本来就对的时候不要每帧重设，避免切集时抖一下
         if (Math.abs(dy) > 1f) fullRow.setTranslationY(dy);
+        favAligned = true;
+        if (fullRow.getVisibility() != View.VISIBLE) fullRow.setVisibility(View.VISIBLE);
     }
 
     // ---------------------------------------------------------------- 横屏
@@ -1792,9 +2131,9 @@ public class PlayerActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         stage.setClipChildren(false);
 
-        cardNext = buildSwipeCard();
+        cardNext = buildSwipeCard(true);
         cardNext.setVisibility(View.INVISIBLE);
-        cardPrev = buildSwipeCard();
+        cardPrev = buildSwipeCard(false);
         cardPrev.setVisibility(View.INVISIBLE);
         root.addView(cardNext, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -1825,10 +2164,8 @@ public class PlayerActivity extends Activity {
         tlp.gravity = Gravity.TOP;
         root.addView(topBar, tlp);
 
-        topBar.addView(iconHit(R.drawable.ic_back, 22, () -> {
-            saveHistory();
-            finish();
-        }), Ui.lp(Ui.dp(this, 40), Ui.dp(this, 40)));
+        topBar.addView(iconHit(R.drawable.ic_back, 22, this::backOneStep),
+                Ui.lp(Ui.dp(this, 40), Ui.dp(this, 40)));
 
         epLabel = Ui.bold(this, landscapeTitle(), 14f, 0xFFFFFFFF);
         epLabel.setSingleLine(true);
@@ -2077,10 +2414,21 @@ public class PlayerActivity extends Activity {
         }
     };
 
+    /** 已经锁定了倍速时再长按：只提示「已锁定」，不再重新起播加速 */
+    private final Runnable lockedHintTask = new Runnable() {
+        @Override
+        public void run() {
+            if (fingerMoved || player == null || !boostLocked) return;
+            haptic(HapticFeedbackConstants.LONG_PRESS);
+            flashTip("已锁定 " + fmtSpeed(boostSpeed) + " · 下滑恢复原速", 1800);
+        }
+    };
+
     private void startBoost() {
         if (player == null) return;
         boosting = true;
         player.setPlaybackSpeed(boostSpeed);
+        showSpeedTop(boostSpeed);
         vibrate();
         flashTip(fmtSpeed(boostSpeed) + " 播放中 · 上滑锁定", 10_000L);
     }
@@ -2088,13 +2436,16 @@ public class PlayerActivity extends Activity {
     private void stopBoost() {
         boosting = false;
         if (player != null) player.setPlaybackSpeed(speed);
+        showSpeedTop(speed);
         hideTipNow();
     }
 
     private void lockBoost() {
         boostLocked = true;
+        unlockHinted = false;
         if (player != null) player.setPlaybackSpeed(boostSpeed);
-        vibrate();
+        showSpeedTop(boostSpeed);
+        haptic(HapticFeedbackConstants.LONG_PRESS);
         flashTip("已锁定 " + fmtSpeed(boostSpeed) + " · 下滑恢复", 1200);
     }
 
@@ -2102,9 +2453,18 @@ public class PlayerActivity extends Activity {
         boostLocked = false;
         boosting = false;
         swipeBlocked = true;   // 恢复倍速的这一下不要顺带滑到上一集
+        unlockHinted = false;
         if (player != null) player.setPlaybackSpeed(speed);
-        vibrate();
-        flashTip("已恢复 " + fmtSpeed(speed), 1000);
+        showSpeedTop(speed);
+        haptic(HapticFeedbackConstants.LONG_PRESS);   // 解锁给一次明显的反馈
+        flashTip("已恢复 " + fmtSpeed(speed) + " 倍速", 1200);
+    }
+
+    /** 右上角倍速角标实时跟随实际播放速度（锁定 / 长按加速也同步） */
+    private void showSpeedTop(float v) {
+        if (speedTop != null) {
+            speedTop.setText(isLandscape() ? fmtSpeed(v) : " " + fmtSpeed(v));
+        }
     }
 
     private void jumpBy(long deltaMs, String tip) {
@@ -2116,11 +2476,40 @@ public class PlayerActivity extends Activity {
         flashTip(tip + "  " + Ui.hhmmss(target), 1100);
     }
 
-    private void vibrate() {
+    /**
+     * 触感反馈：performHapticFeedback 依赖系统「触摸振动」开关，很多 ROM 关掉后完全无感。
+     * 这里两条都走：先给 View 的 haptic（有就用），再直接驱动振动器保证一定有反馈。
+     */
+    private void haptic(int kind) {
         try {
-            root.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            if (root != null) root.performHapticFeedback(kind);
         } catch (Throwable ignored) {
         }
+        boolean strong = kind == HapticFeedbackConstants.LONG_PRESS;
+        try {
+            Vibrator v = null;
+            if (Build.VERSION.SDK_INT >= 31) {
+                VibratorManager vm = (VibratorManager)
+                        getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
+                if (vm != null) v = vm.getDefaultVibrator();
+            }
+            if (v == null) {
+                v = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+            }
+            if (v == null || !v.hasVibrator()) return;
+            long ms = strong ? 32L : 12L;
+            int amp = strong ? 220 : 120;
+            if (Build.VERSION.SDK_INT >= 26) {
+                v.vibrate(VibrationEffect.createOneShot(ms, amp));
+            } else {
+                v.vibrate(ms);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void vibrate() {
+        haptic(HapticFeedbackConstants.CLOCK_TICK);
     }
 
     // ================================================================ 显隐 / 清屏
@@ -2271,6 +2660,18 @@ public class PlayerActivity extends Activity {
         syncLike();
         vibrate();
         flashTip(liked ? "已点赞" : "已取消点赞", 1000);
+        // 同步到账号：不写云端的话「我的 - 我的喜欢」永远是空的
+        final int likeEp = Math.max(1, ep);
+        final boolean on = liked;
+        Api.likeVideo(videoId, likeEp, on, new Api.Cb<org.json.JSONObject>() {
+            @Override
+            public void ok(org.json.JSONObject data) {
+            }
+
+            @Override
+            public void err(String msg) {
+            }
+        });
     }
 
     private void loadHeatComment() {
@@ -2346,7 +2747,7 @@ public class PlayerActivity extends Activity {
 
     private void systemShare() {
         String url = videoId > 0
-                ? "https://huangguoai.com/videos/" + videoId
+                ? Api.videoUrl(videoId)
                 : (streamUrl.isEmpty() ? "" : streamUrl);
         Intent send = new Intent(Intent.ACTION_SEND);
         send.setType("text/plain");
@@ -2361,7 +2762,7 @@ public class PlayerActivity extends Activity {
             Intent send = new Intent(Intent.ACTION_SEND);
             send.setType("text/plain");
             send.setPackage(pkg);
-            send.putExtra(Intent.EXTRA_TEXT, "https://huangguoai.com/videos/" + videoId);
+            send.putExtra(Intent.EXTRA_TEXT, Api.videoUrl(videoId));
             startActivity(send);
         } catch (Throwable t) {
             flashTip("没有安装 " + label, 1200);
@@ -2369,12 +2770,98 @@ public class PlayerActivity extends Activity {
     }
 
     private void copyLink() {
-        String url = videoId > 0 ? "https://huangguoai.com/videos/" + videoId : streamUrl;
+        String url = videoId > 0 ? Api.videoUrl(videoId) : streamUrl;
         if (url == null || url.isEmpty()) {
             flashTip("没有可复制的链接", 1000);
             return;
         }
         Ui.copy(this, url, "链接已复制");
+    }
+
+    // ================================================================ 分享弹窗
+
+    /** 右侧分享按钮：只弹分享这一块，不再打开整个「更多」 */
+    private void buildShareSheet() {
+        shareLayer = new FrameLayout(this);
+        shareLayer.setBackgroundColor(0x99000000);
+        shareLayer.setVisibility(View.GONE);
+        shareLayer.setOnClickListener(v -> hideShareSheet());
+        root.addView(shareLayer, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        LinearLayout box = Ui.col(this);
+        box.setBackground(Ui.round(Ui.darkGlass ? 0xFF1B1B1D : 0xFFFFFFFF, Ui.dp(this, 18)));
+        box.setPadding(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 16),
+                Ui.dp(this, 20) + insetBottom);
+        box.setClickable(true);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.BOTTOM;
+        shareLayer.addView(box, lp);
+
+        LinearLayout head = Ui.row(this);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams hp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                Ui.dp(this, 40));
+        box.addView(head, hp);
+        TextView title = Ui.bold(this, "分享", 15f,
+                Ui.darkGlass ? 0xFFFFFFFF : 0xFF23262B);
+        LinearLayout.LayoutParams tp = Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tp.weight = 1f;
+        head.addView(title, tp);
+        head.addView(iconHitDark(R.drawable.ic_close, 18, this::hideShareSheet),
+                Ui.lp(Ui.dp(this, 34), Ui.dp(this, 34)));
+
+        LinearLayout row = Ui.row(this);
+        LinearLayout.LayoutParams rp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        rp.topMargin = Ui.dp(this, 6);
+        box.addView(row, rp);
+        row.addView(shareEntry("微", "微信", 0xFF3EB575, () -> {
+            hideShareSheet();
+            shareTo("com.tencent.mm", "微信");
+        }), shareLp(0));
+        row.addView(shareEntry("Q", "QQ", 0xFF2D8CF0, () -> {
+            hideShareSheet();
+            shareTo("com.tencent.mobileqq", "QQ");
+        }), shareLp(10));
+        row.addView(shareEntry("链", "复制链接", 0xFF8C9099, () -> {
+            hideShareSheet();
+            copyLink();
+        }), shareLp(10));
+        row.addView(shareEntry("更", "更多", 0xFF8C9099, () -> {
+            hideShareSheet();
+            systemShare();
+        }), shareLp(10));
+    }
+
+    private void showShareSheet() {
+        if (shareLayer == null) buildShareSheet();
+        ui.removeCallbacks(hideTask);
+        View card = shareLayer.getChildAt(0);
+        if (card != null) {
+            card.setPadding(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 16),
+                    Ui.dp(this, 20) + insetBottom);
+        }
+        if (card != null) {
+            card.setTranslationY(Ui.dp(this, 240));
+            card.animate().translationY(0f).setDuration(200).start();
+        }
+        shareLayer.setVisibility(View.VISIBLE);
+        shareLayer.setAlpha(0f);
+        shareLayer.animate().alpha(1f).setDuration(160).start();
+    }
+
+    private void hideShareSheet() {
+        if (shareLayer == null || shareLayer.getVisibility() != View.VISIBLE) return;
+        View card = shareLayer.getChildAt(0);
+        if (card != null) {
+            card.animate().translationY(Ui.dp(this, 260)).setDuration(170)
+                    .withEndAction(() -> shareLayer.setVisibility(View.GONE)).start();
+        } else {
+            shareLayer.setVisibility(View.GONE);
+        }
+        shareLayer.animate().alpha(0f).setDuration(140).start();
     }
 
     // ================================================================ 更多面板
@@ -3251,19 +3738,34 @@ public class PlayerActivity extends Activity {
                     return;
                 }
                 String series = dramaTitle == null || dramaTitle.isEmpty() ? "未命名" : dramaTitle;
+                Downloads.requestPermission(PlayerActivity.this);
                 HlsDownloader.download(PlayerActivity.this, url, series,
-                        "第" + targetEp + "集.mp4", new HlsDownloader.Cb() {
+                        "第" + targetEp + "集.mp4", videoId, targetEp, epCount,
+                        dramaTitle, cover, new HlsDownloader.Cb() {
                             @Override
                             public void onProgress(int done, int total, String note) {
-                                runOnUiThread(() -> flashTip("下载第 " + targetEp + " 集 "
-                                        + done + "/" + total, 900));
                             }
 
                             @Override
-                            public void onDone(String path) {
-                                if (path != null && !path.isEmpty()) {
-                                    Store.get(PlayerActivity.this)
-                                            .saveLocalFile(videoId, targetEp, path);
+                            public void onBytes(long bytes, long total, int segDone,
+                                                int segTotal, String note) {
+                                int pct = total > 0
+                                        ? (int) Math.min(100, bytes * 100 / total) : 0;
+                                runOnUiThread(() -> flashTip("下载第 " + targetEp + " 集 "
+                                        + pct + "%", 900));
+                            }
+
+                            @Override
+                            public void onDone(String uri, long size) {
+                                if (uri != null && !uri.isEmpty()) {
+                                    Store st = Store.get(PlayerActivity.this);
+                                    st.saveLocalFile(videoId, targetEp, uri, size);
+                                    // 同时写进「缓存剧集」表：详情页、我的-离线缓存都读这张表，
+                                    // 只写 cached_file 会让这两处看不到播放器里下载的集
+                                    st.cacheEpisode(videoId,
+                                            dramaTitle == null ? "" : dramaTitle,
+                                            cover == null ? "" : cover,
+                                            targetEp, epCount);
                                 }
                                 runOnUiThread(() -> downloadQueue(queue, index + 1));
                             }
@@ -3477,6 +3979,11 @@ public class PlayerActivity extends Activity {
                         downY = -1f;
                         return true;
                     }
+                    if (shareLayer != null && shareLayer.getVisibility() == View.VISIBLE) {
+                        hideShareSheet();
+                        downY = -1f;
+                        return true;
+                    }
                     if (downloadOpen) {
                         hideDownload();
                         downY = -1f;
@@ -3491,9 +3998,12 @@ public class PlayerActivity extends Activity {
                     downInCenter = inCenterArea(downRawX, downY);
                     if (player != null) {
                         if (boostLocked) {
-                            // 已锁定倍速：按下直接进倍速手势，只有下滑才解锁，
-                            // 期间任何上下滑动都不再当作切集手势
+                            // 已锁定倍速：按下直接进倍速手势，只有下滑才解锁；
+                            // 再长按 360ms 给一次「已锁定」提示 + 震动
                             boosting = true;
+                            unlockHinted = false;
+                            ui.removeCallbacks(lockedHintTask);
+                            ui.postDelayed(lockedHintTask, LONG_PRESS_MS);
                         } else {
                             ui.postDelayed(longPressTask, LONG_PRESS_MS);
                         }
@@ -3515,9 +4025,25 @@ public class PlayerActivity extends Activity {
                     int slop = Ui.dp(this, 8);
 
                     if (boosting) {
+                        // 手指一旦动了，就不再算「长按」：撤掉还没触发的锁定提示
+                        if (Math.abs(dy) > slop || adx > slop) {
+                            ui.removeCallbacks(lockedHintTask);
+                            ui.removeCallbacks(longPressTask);
+                        }
                         int lock = lockThresholdPx(e);
-                        if (!boostLocked && dy >= lock) lockBoost();
-                        else if (boostLocked && dy <= -lock) unlockBoost();
+                        if (!boostLocked && dy >= lock) {
+                            lockBoost();
+                        } else if (boostLocked && dy <= -lock) {
+                            unlockBoost();
+                        } else if (boostLocked && dy < -Ui.dp(this, 18)) {
+                            // 往下拉的过程中给方向提示，别让人以为卡住了
+                            if (!unlockHinted) {
+                                unlockHinted = true;
+                                flashTip("继续下滑恢复原速", 1200);
+                            }
+                        } else if (boostLocked && dy >= -Ui.dp(this, 6)) {
+                            unlockHinted = false;
+                        }
                         return true;
                     }
 
@@ -3559,6 +4085,7 @@ public class PlayerActivity extends Activity {
                     float dy = downY >= 0f ? downY - e.getRawY() : 0f;
                     float adx = Math.abs(e.getX() - downX);
                     ui.removeCallbacks(longPressTask);
+                    ui.removeCallbacks(lockedHintTask);
                     if (gestureMode == G_SEEK && durationMs > 0 && seek != null) {
                         player.seekTo((long) durationMs * seek.getProgress() / 1000L);
                         vibrate();
@@ -3645,6 +4172,7 @@ public class PlayerActivity extends Activity {
                 }
                 cardNext.setTranslationY(h - offset);
                 cardNext.setVisibility(View.VISIBLE);
+                showLivePreview(cardNext, nextPreview);
             }
             if (cardPrev != null) cardPrev.setVisibility(View.INVISIBLE);
             ensureFrame(ep + 1, frameOf(cardNext));
@@ -3658,6 +4186,7 @@ public class PlayerActivity extends Activity {
                 }
                 cardPrev.setTranslationY(-h - offset);
                 cardPrev.setVisibility(View.VISIBLE);
+                showLivePreview(cardPrev, prevPreview);
             }
             if (cardNext != null) cardNext.setVisibility(View.INVISIBLE);
             ensureFrame(ep - 1, frameOf(cardPrev));
@@ -3667,7 +4196,7 @@ public class PlayerActivity extends Activity {
         }
     }
 
-    private FrameLayout buildSwipeCard() {
+    private FrameLayout buildSwipeCard(boolean next) {
         FrameLayout box = new FrameLayout(this);
         box.setBackgroundColor(0xFF000000);
         ImageView frame = new ImageView(this);
@@ -3675,8 +4204,51 @@ public class PlayerActivity extends Activity {
         box.addView(frame, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
                 Gravity.CENTER));
+
+        // 真实画面层：下一个视频提前解码到这里，滑动时看到的是在动的画面而不是静帧
+        TextureView tv = new TextureView(this);
+        tv.setVisibility(View.INVISIBLE);
+        box.addView(tv, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER));
+        if (next) nextPreview = tv;
+        else prevPreview = tv;
+
+        // 右侧竖排：与真实布局一致，滑过来时按钮已经在那
+        LinearLayout side = Ui.col(this);
+        side.setGravity(Gravity.CENTER_HORIZONTAL);
+        FrameLayout.LayoutParams slp = new FrameLayout.LayoutParams(
+                Ui.dp(this, 78), ViewGroup.LayoutParams.WRAP_CONTENT);
+        slp.gravity = Gravity.END | Gravity.BOTTOM;
+        slp.bottomMargin = Ui.dp(this, 88) + insetBottom;
+        slp.rightMargin = Ui.dp(this, 6);
+        box.addView(side, slp);
+        int[] icons = {R.drawable.ic_star, R.drawable.ic_comment_filled,
+                R.drawable.ic_heart, R.drawable.ic_share_arrow};
+        String[] labels = {"收藏", "评论", "点赞", "分享"};
+        for (int i = 0; i < icons.length; i++) {
+            LinearLayout item = Ui.col(this);
+            item.setGravity(Gravity.CENTER_HORIZONTAL);
+            ImageView iv = new ImageView(this);
+            iv.setImageResource(icons[i]);
+            iv.setColorFilter(0xFFFFFFFF);
+            item.addView(iv, Ui.lp(Ui.dp(this, 40), Ui.dp(this, 40)));
+            TextView lb = Ui.text(this, labels[i], 12f, 0xFFFFFFFF);
+            lb.setGravity(Gravity.CENTER);
+            LinearLayout.LayoutParams lp = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.topMargin = Ui.dp(this, 4);
+            item.addView(lb, lp);
+            LinearLayout.LayoutParams ilp = Ui.lp(Ui.dp(this, 76),
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            ilp.topMargin = Ui.dp(this, 14);
+            side.addView(item, ilp);
+        }
+
+        // 底部：剧名 / 副标题 / 进度 / 选集条 —— 每一行高度与真实底栏完全一致，
+        // 滑动落定后真实底栏出现在同一位置，视觉上不会「跳一下」
         LinearLayout info = Ui.col(this);
-        info.setPadding(Ui.dp(this, 16), Ui.dp(this, 10), Ui.dp(this, 10),
+        info.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 10),
                 Ui.dp(this, 10) + insetBottom);
         info.setBackground(bottomVeil());
         FrameLayout.LayoutParams ilp = new FrameLayout.LayoutParams(
@@ -3684,18 +4256,36 @@ public class PlayerActivity extends Activity {
         ilp.gravity = Gravity.BOTTOM;
         box.addView(info, ilp);
 
-        TextView title = Ui.bold(this, (dramaTitle == null || dramaTitle.isEmpty()
-                ? "未命名" : dramaTitle) + "  ›", 17f, 0xFFFFFFFF);
+        TextView title = Ui.bold(this, dramaTitle == null || dramaTitle.isEmpty()
+                ? "未命名" : dramaTitle, 17f, 0xFFFFFFFF);
         title.setSingleLine(true);
         title.setEllipsize(TextUtils.TruncateAt.END);
-        info.addView(title);
+        title.setGravity(Gravity.CENTER_VERTICAL);
+        info.addView(title, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 24)));
 
-        TextView sub = Ui.text(this, "第 1 集 | 正在加载…", 12.5f, 0xE6FFFFFF);
+        TextView sub = Ui.text(this, "第 1 集", 12.5f, 0xE6FFFFFF);
         sub.setSingleLine(true);
-        LinearLayout.LayoutParams slp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        slp.topMargin = Ui.dp(this, 6);
-        info.addView(sub, slp);
+        sub.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams slp2 = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                Ui.dp(this, 18));
+        slp2.topMargin = Ui.dp(this, 6);
+        info.addView(sub, slp2);
+
+        // 与正式底栏的 seek 行同高（20dp + 6dp），线画在中间
+        FrameLayout seekRow = new FrameLayout(this);
+        LinearLayout.LayoutParams srp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                Ui.dp(this, 20));
+        srp.topMargin = Ui.dp(this, 6);
+        info.addView(seekRow, srp);
+
+        View bar = new View(this);
+        bar.setBackground(Ui.round(0x3DFFFFFF, Ui.dp(this, 1.5f)));
+        FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(2, Ui.dp(this, 1)));
+        blp.gravity = Gravity.CENTER_VERTICAL;
+        blp.leftMargin = Ui.dp(this, 5);
+        blp.rightMargin = Ui.dp(this, 5);
+        seekRow.addView(bar, blp);
 
         TextView pill = Ui.text(this, epPillText(), 12.5f, 0xFFFFFFFF);
         pill.setGravity(Gravity.CENTER_VERTICAL);
@@ -3703,7 +4293,7 @@ public class PlayerActivity extends Activity {
         pill.setBackground(Ui.round(0xE62A2A2A, Ui.dp(this, 10)));
         LinearLayout.LayoutParams plp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 Ui.dp(this, 42));
-        plp.topMargin = Ui.dp(this, 10);
+        plp.topMargin = Ui.dp(this, 6);
         info.addView(pill, plp);
         return box;
     }
@@ -3720,8 +4310,8 @@ public class PlayerActivity extends Activity {
             ((TextView) v).setText("第 " + targetEp + " 集"
                     + (epCount > 0 ? " / 全 " + epCount + " 集" : ""));
         }
-        if (info.getChildCount() > 2) {
-            View pv = info.getChildAt(2);
+        if (info.getChildCount() > 3) {
+            View pv = info.getChildAt(3);
             if (pv instanceof TextView) ((TextView) pv).setText(epPillText());
         }
     }
@@ -3732,12 +4322,28 @@ public class PlayerActivity extends Activity {
         return v instanceof ImageView ? (ImageView) v : null;
     }
 
+    /** 预加载的这一集已经解码出画面就直接用它，否则退回首帧静图 */
+    private void showLivePreview(FrameLayout card, TextureView tv) {
+        if (card == null) return;
+        ImageView frame = frameOf(card);
+        boolean live = tv != null
+                && nextLoader != null
+                && nextLoader.getPlaybackState() == Player.STATE_READY
+                && nextLoader.getVideoSize().width > 0;
+        if (tv != null) tv.setVisibility(live ? View.VISIBLE : View.INVISIBLE);
+        if (frame != null) frame.setVisibility(live ? View.INVISIBLE : View.VISIBLE);
+        if (live) fitPreview(tv, nextLoader.getVideoSize().width,
+                nextLoader.getVideoSize().height);
+    }
+
     private int swipeHeight() {
         return Math.max(Ui.dp(this, 200), root.getHeight());
     }
 
     private void resetCards() {
         if (stage != null) stage.setTranslationY(0f);
+        if (nextPreview != null) nextPreview.setVisibility(View.INVISIBLE);
+        if (prevPreview != null) prevPreview.setVisibility(View.INVISIBLE);
         if (cardNext != null) {
             cardNext.setTranslationY(swipeHeight());
             cardNext.setVisibility(View.INVISIBLE);
@@ -3808,13 +4414,27 @@ public class PlayerActivity extends Activity {
         boolean goNext = dy > threshold || (fastFling && dy > 0);
         boolean goPrev = dy < -threshold || (fastFling && dy < 0);
         boolean canNext = epCount <= 0 || ep < epCount;
-        if (goNext && canNext) {
-            animateSwipe(-h, () -> playNext());
-            vibrate();
-        } else if (goPrev && ep > 1) {
-            animateSwipe(h, () -> playPrev());
-            vibrate();
+        if (goNext) {
+            if (canNext) {
+                animateSwipe(-h, () -> playNext());
+                vibrate();
+            } else {
+                // 最后一集再上滑：给一句提示，卡片弹回原位
+                resetCards();
+                flashTip("已是最后一集", 1300);
+                vibrate();
+            }
+        } else if (goPrev) {
+            if (ep > 1) {
+                animateSwipe(h, () -> playPrev());
+                vibrate();
+            } else {
+                resetCards();
+                flashTip("已是第一集", 1300);
+                vibrate();
+            }
         } else {
+            if (nextLoader != null) nextLoader.pause();
             resetCards();
         }
     }

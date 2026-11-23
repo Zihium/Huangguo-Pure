@@ -4,6 +4,10 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- 长按锁定倍速等操作的触感反馈 -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- 下载进度通知（Android 13+ 需要用户授权） -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- 应用内直接下载更新包并调起安装，不再跳浏览器 -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 

@@ -61,6 +61,8 @@ public final class Store extends SQLiteOpenHelper {
         public String cover = "";
         public int epCount;
         public long updatedAt;
+        /** 已缓存文件的字节总和（0 = 老记录还没记大小） */
+        public long totalSize;
         public final Set<Integer> eps = new LinkedHashSet<>();
 
         public int count() {
@@ -94,7 +96,7 @@ public final class Store extends SQLiteOpenHelper {
     private final Context appCtx;
 
     private Store(Context c) {
-        super(c, "huangguo_local.db", null, 8);
+        super(c, "huangguo_local.db", null, 9);
         appCtx = c.getApplicationContext();
     }
 
@@ -208,7 +210,10 @@ public final class Store extends SQLiteOpenHelper {
                 }
             }
             java.io.File f = new java.io.File(uriOrPath);
-            return f.isFile() && f.length() > 0;
+            if (f.isFile() && f.length() > 0) return true;
+            // "Download/Huangguo/xxx/第1集.mp4" 这类相对路径：Android 10+ 用 File 探不到，
+            // 交给 MediaStore 查一次
+            return MediaSave.exists(appCtx, uriOrPath);
         } catch (Exception e) {
             return false;
         }
@@ -241,8 +246,8 @@ public final class Store extends SQLiteOpenHelper {
                 + "vid INTEGER PRIMARY KEY, json TEXT, updated_at INTEGER)");
         // v8：每集本地文件 uri（离线播放用）
         db.execSQL("CREATE TABLE IF NOT EXISTS cached_file ("
-                + "vid INTEGER, ep INTEGER, uri TEXT, updated_at INTEGER,"
-                + " PRIMARY KEY(vid, ep))");
+                + "vid INTEGER, ep INTEGER, uri TEXT, size INTEGER DEFAULT 0,"
+                + " updated_at INTEGER, PRIMARY KEY(vid, ep))");
     }
 
     @Override
@@ -304,8 +309,15 @@ public final class Store extends SQLiteOpenHelper {
         if (oldVersion < 8) {
             try {
                 db.execSQL("CREATE TABLE IF NOT EXISTS cached_file ("
-                        + "vid INTEGER, ep INTEGER, uri TEXT, updated_at INTEGER,"
-                        + " PRIMARY KEY(vid, ep))");
+                        + "vid INTEGER, ep INTEGER, uri TEXT, size INTEGER DEFAULT 0,"
+                        + " updated_at INTEGER, PRIMARY KEY(vid, ep))");
+            } catch (Exception ignored) {
+            }
+        }
+        // v9：缓存文件大小（离线缓存列表显示「已缓存 70.1 MB」）
+        if (oldVersion < 9) {
+            try {
+                db.execSQL("ALTER TABLE cached_file ADD COLUMN size INTEGER DEFAULT 0");
             } catch (Exception ignored) {
             }
         }
@@ -362,6 +374,23 @@ public final class Store extends SQLiteOpenHelper {
         cv.put("updated_at", System.currentTimeMillis());
         db.insertWithOnConflict("likes", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
         return true;
+    }
+
+    /** 本地已点赞的视频 id（新的在前）：没登录 / 没网时「我的喜欢」也能看到 */
+    public List<Long> likedVideoIds() {
+        List<Long> out = new ArrayList<>();
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT k FROM likes WHERE k LIKE 'video:%' ORDER BY updated_at DESC", null)) {
+            while (c.moveToNext()) {
+                String k = c.getString(0);
+                try {
+                    out.add(Long.parseLong(k.substring("video:".length())));
+                } catch (Exception ignored) {
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return out;
     }
 
     public boolean isLiked(String kind, long id) {
@@ -553,17 +582,45 @@ public final class Store extends SQLiteOpenHelper {
 
     /** 记录某集下载后的本地 uri（离线播放直接用它） */
     public void saveLocalFile(long videoId, int ep, String uri) {
+        saveLocalFile(videoId, ep, uri, 0L);
+    }
+
+    /** 记录本地 uri + 文件大小；size &lt;= 0 时保留原值 */
+    public void saveLocalFile(long videoId, int ep, String uri, long size) {
         if (videoId <= 0 || ep <= 0 || uri == null || uri.isEmpty()) return;
         try {
             ContentValues cv = new ContentValues();
             cv.put("vid", videoId);
             cv.put("ep", ep);
             cv.put("uri", uri);
+            if (size > 0) cv.put("size", size);
             cv.put("updated_at", System.currentTimeMillis());
             getWritableDatabase().insertWithOnConflict("cached_file", null, cv,
                     SQLiteDatabase.CONFLICT_REPLACE);
         } catch (Exception ignored) {
         }
+    }
+
+    /** 某集缓存文件大小；没有返回 0 */
+    public long localSize(long videoId, int ep) {
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT size FROM cached_file WHERE vid=? AND ep=?",
+                new String[]{String.valueOf(videoId), String.valueOf(ep)})) {
+            if (c.moveToFirst()) return c.getLong(0);
+        } catch (Exception ignored) {
+        }
+        return 0L;
+    }
+
+    /** 这部剧已缓存文件的总大小 */
+    public long cachedTotalSize(long videoId) {
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT SUM(size) FROM cached_file WHERE vid=?",
+                new String[]{String.valueOf(videoId)})) {
+            if (c.moveToFirst()) return c.getLong(0);
+        } catch (Exception ignored) {
+        }
+        return 0L;
     }
 
     /** 某集的本地文件 uri；没有返回 null */
@@ -596,9 +653,36 @@ public final class Store extends SQLiteOpenHelper {
                 new String[]{String.valueOf(videoId)});
     }
 
+    /** 只删某几集的缓存记录（cached_file + cached.eps），集数删空则整条记录移除 */
+    public void removeCachedEpisodes(long videoId, java.util.Collection<Integer> eps) {
+        if (videoId <= 0 || eps == null || eps.isEmpty()) return;
+        Set<Integer> left = cachedEps(videoId);
+        left.removeAll(eps);
+        SQLiteDatabase db = getWritableDatabase();
+        for (Integer e : eps) {
+            try {
+                db.delete("cached_file", "vid=? AND ep=?",
+                        new String[]{String.valueOf(videoId), String.valueOf(e)});
+            } catch (Exception ignored) {
+            }
+        }
+        if (left.isEmpty()) {
+            db.delete("cached", "vid=?", new String[]{String.valueOf(videoId)});
+            return;
+        }
+        try {
+            ContentValues cv = new ContentValues();
+            cv.put("eps", joinEps(left));
+            cv.put("updated_at", System.currentTimeMillis());
+            db.update("cached", cv, "vid=?", new String[]{String.valueOf(videoId)});
+        } catch (Exception ignored) {
+        }
+    }
+
     /** 已缓存剧集列表（新的在前） */
     public List<Cached> cachedList() {
         List<Cached> out = new ArrayList<>();
+        Set<Long> seen = new LinkedHashSet<>();
         try (Cursor c = getReadableDatabase().rawQuery(
                 "SELECT vid,title,cover,eps,ep_count,updated_at FROM cached"
                         + " ORDER BY updated_at DESC", null)) {
@@ -610,8 +694,42 @@ public final class Store extends SQLiteOpenHelper {
                 k.eps.addAll(splitEps(c.getString(3)));
                 k.epCount = c.getInt(4);
                 k.updatedAt = c.getLong(5);
-                if (!k.eps.isEmpty()) out.add(k);
+                k.totalSize = cachedTotalSize(k.id);
+                if (!k.eps.isEmpty()) {
+                    out.add(k);
+                    seen.add(k.id);
+                }
             }
+        }
+        // cached_file 里有文件、cached 表却缺记录的（老版本删记录没删文件、或迁移中断）：
+        // 用文件表补一条，列表里不会凭空少一部剧
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT vid, GROUP_CONCAT(ep), SUM(size), MAX(updated_at)"
+                        + " FROM cached_file GROUP BY vid", null)) {
+            while (c.moveToNext()) {
+                long vid = c.getLong(0);
+                if (seen.contains(vid)) continue;
+                Cached k = new Cached();
+                k.id = vid;
+                k.eps.addAll(splitEps(c.getString(1)));
+                k.totalSize = c.getLong(2);
+                k.updatedAt = c.getLong(3);
+                if (k.eps.isEmpty()) continue;
+                // 标题 / 封面从观看历史里补
+                try (Cursor h = getReadableDatabase().rawQuery(
+                        "SELECT title,cover,ep_count FROM history WHERE id=?",
+                        new String[]{String.valueOf(key(T_VIDEO, vid))})) {
+                    if (h.moveToFirst()) {
+                        k.title = h.getString(0) == null ? "" : h.getString(0);
+                        k.cover = h.getString(1) == null ? "" : h.getString(1);
+                        k.epCount = h.getInt(2);
+                    }
+                } catch (Exception ignored) {
+                }
+                if (k.title == null || k.title.isEmpty()) k.title = "已缓存剧集";
+                out.add(k);
+            }
+        } catch (Exception ignored) {
         }
         return out;
     }

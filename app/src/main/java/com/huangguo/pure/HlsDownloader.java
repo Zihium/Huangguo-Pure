@@ -1,16 +1,11 @@
 package com.huangguo.pure;
 
-import android.media.MediaCodec;
-import android.media.MediaExtractor;
-import android.media.MediaFormat;
-import android.media.MediaMuxer;
 import android.util.Log;
 
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.net.URI;
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
@@ -26,17 +21,24 @@ import okhttp3.Response;
 
 /**
  * HLS 下载器：master 清单自动选最高 BANDWIDTH 变体 → 拉分片清单 →
- * AES-128 解密 → 边下边写临时 TS（不再整段占内存）→
- * MediaExtractor / MediaMuxer 重封装成 .mp4（H.264/HEVC 视频 + AAC 音频，
- * 直接用任何播放器可播）。重封装失败或编码不受支持时回退保存原始 .ts。
+ * AES-128 解密 → 边下边写临时 TS（不再整段占内存）→ 直接落盘为 .ts。
+ * 不转 MP4：mp4 的 moov 索引在文件末尾，配 content:// 的 seek 在部分机型上
+ * 会反复缓冲、画面卡在第一帧；TS 是流式容器，ExoPlayer 播本地 TS 无此问题。
  * 最终经 MediaSave 落到 Download/Huangguo/<剧名>/。
+ *
+ * 进度：按已下载字节上报（总大小用分片均值推算），同时更新 Downloads 通知栏。
  */
 public final class HlsDownloader {
 
     public interface Cb {
+        /** 旧接口：仅分片计数 */
         void onProgress(int done, int total, String note);
 
-        void onDone(String path);
+        /** 字节进度：bytes 已下载 / total 预计总量；取消时 requested 为 true */
+        void onBytes(long bytes, long total, int segDone, int segTotal, String note);
+
+        /** uri 可直接播放（content:// 或绝对路径） */
+        void onDone(String uri, long size);
 
         void onErr(String msg);
     }
@@ -51,20 +53,55 @@ public final class HlsDownloader {
     private HlsDownloader() {
     }
 
+    /** 旧签名：不带任务（不更新通知栏） */
     public static void download(final android.content.Context ctx, final String hlsUrl,
                                 final String series, final String fileName, final Cb cb) {
+        download(ctx, hlsUrl, series, fileName, 0L, 0, 0, "", "", cb);
+    }
+
+    /**
+     * 带剧集信息的下载：videoId/ep 用于通知栏与「我的-离线缓存」进度条。
+     * videoId &lt;= 0 时只走回调，不建任务。
+     */
+    public static void download(final android.content.Context ctx, final String hlsUrl,
+                                final String series, final String fileName,
+                                final long videoId, final int ep, final int epCount,
+                                final String title, final String cover, final Cb cb) {
         new Thread(() -> {
+            Downloads.Task task = null;
             try {
-                String path = run(ctx, hlsUrl, series, fileName, cb);
-                cb.onDone(path);
+                if (videoId > 0 && ep > 0) {
+                    task = Downloads.begin(ctx, videoId, ep,
+                            series, fileName, epCount, title, cover);
+                    Downloads.requestPermission(ctx instanceof android.app.Activity
+                            ? (android.app.Activity) ctx : null);
+                }
+                String path = run(ctx, hlsUrl, series, fileName, task, cb);
+                long size = MediaSave.sizeOf(ctx, path);
+                if (size <= 0 && path != null && !path.contains("://")) {
+                    size = new File(path).length();
+                }
+                if (task != null) Downloads.finish(ctx, task, size);
+                Downloads.Task finalTask = task;
+                long finalSize = size;
+                if (ctx instanceof android.app.Activity) {
+                    ((android.app.Activity) ctx).runOnUiThread(
+                            () -> cb.onDone(path, finalSize));
+                } else {
+                    cb.onDone(path, finalSize);
+                }
+                return;
             } catch (Exception e) {
-                cb.onErr(e.getClass().getSimpleName() + ": " + e.getMessage());
+                String msg = e.getClass().getSimpleName()
+                        + (e.getMessage() == null ? "" : ": " + e.getMessage());
+                if (task != null) Downloads.fail(ctx, task, msg);
+                cb.onErr(msg);
             }
         }, "hls-dl").start();
     }
 
     private static String run(android.content.Context ctx, String url, String series,
-                              String fileName, Cb cb) throws Exception {
+                              String fileName, Downloads.Task task, Cb cb) throws Exception {
         // 基础文件名：调用方可能带 .ts / .mp4 后缀，统一剥掉再按产物补
         String base = fileName == null ? "video" : fileName.trim();
         int dot = base.lastIndexOf('.');
@@ -134,7 +171,9 @@ public final class HlsDownloader {
             key = new SecretKeySpec(kb, "AES");
         }
 
-        cb.onProgress(0, segs.size(), "开始下载 " + segs.size() + " 个分片");
+        int total = segs.size();
+        cb.onProgress(0, total, "开始下载 " + total + " 个分片");
+        cb.onBytes(0, 0, 0, total, "连接中…");
         File tmpTs = new File(ctx.getCacheDir(),
                 "hg_dl_" + System.currentTimeMillis() + ".ts");
         Cipher cipher = null;
@@ -142,8 +181,13 @@ public final class HlsDownloader {
             cipher = Cipher.getInstance("AES/CBC/PKCS5Padding");
             cipher.init(Cipher.DECRYPT_MODE, key, new IvParameterSpec(iv));
         }
+        long bytes = 0L;
+        long expect = 0L;
         try (FileOutputStream out = new FileOutputStream(tmpTs)) {
-            for (int i = 0; i < segs.size(); i++) {
+            for (int i = 0; i < total; i++) {
+                if (task != null && task.cancelRequested) {
+                    throw new Exception("用户取消");
+                }
                 byte[] seg = fetchBytes(segs.get(i));
                 if (cipher != null) {
                     try {
@@ -153,119 +197,31 @@ public final class HlsDownloader {
                     }
                 }
                 out.write(seg, 0, seg.length);
-                if (i % 10 == 0 || i == segs.size() - 1) {
-                    cb.onProgress(i + 1, segs.size(), null);
+                bytes += seg.length;
+                // 总量估算：已下完 3 片用均值，否则用首片外推；只增不减，别让进度条倒退
+                long avg = bytes / (i + 1);
+                long guess = avg * total;
+                if (guess > expect) expect = guess;
+                long shown = Math.max(expect, bytes);
+                cb.onBytes(bytes, shown, i + 1, total, null);
+                if (task != null) {
+                    Downloads.progress(ctx, task, bytes, shown, i + 1, total, null);
                 }
+                if (i % 10 == 0 || i == total - 1) cb.onProgress(i + 1, total, null);
             }
         }
+        cb.onProgress(total, total, "正在保存…");
+        cb.onBytes(bytes, Math.max(bytes, expect), total, total, "正在保存…");
+        if (task != null) {
+            Downloads.progress(ctx, task, bytes, Math.max(bytes, expect), total, total, "正在保存…");
+        }
 
-        // TS → MP4 重封装：任何播放器直接可播；失败回退原始 TS
-        cb.onProgress(segs.size(), segs.size(), "正在封装 MP4…");
-        File tmpMp4 = new File(ctx.getCacheDir(),
-                "hg_dl_" + System.currentTimeMillis() + ".mp4");
+        // 直接存原始拼接 TS：TS 是流式容器，没有 mp4 那种「moov 在末尾」的 seek 问题，
+        // ExoPlayer 播本地 TS 不会卡第一帧。每个分片的重复 PAT/PMT 不影响解码。
         try {
-            if (remuxToMp4(tmpTs.getAbsolutePath(), tmpMp4.getAbsolutePath())) {
-                try {
-                    return MediaSave.saveDownloadFile(ctx, tmpMp4, series,
-                            base + ".mp4", "video/mp4");
-                } catch (Exception se) {
-                    Log.w("HlsDownloader", "save mp4 failed, fallback ts: " + se);
-                }
-            }
-            return MediaSave.saveDownloadFile(ctx, tmpTs, series,
-                    base + ".ts", "video/mp2t");
+            return MediaSave.saveDownloadFile(ctx, tmpTs, series, base + ".ts", "video/mp2t");
         } finally {
             tmpTs.delete();
-            tmpMp4.delete();
-        }
-    }
-
-    // ---------------------------------------------------------------- 重封装
-
-    /**
-     * TS → MP4：提取视频轨与音频轨重新封装（点播 TS 常见编码：H.264/HEVC + AAC）。
-     * 找不到轨、编码不受支持或封装中途异常都返回 false，由调用方回退保存 TS。
-     */
-    static boolean remuxToMp4(String tsPath, String mp4Path) {
-        MediaExtractor ex = new MediaExtractor();
-        MediaMuxer mux = null;
-        try {
-            ex.setDataSource(tsPath);
-            int vTrack = -1, aTrack = -1;
-            MediaFormat vFmt = null, aFmt = null;
-            for (int i = 0; i < ex.getTrackCount(); i++) {
-                MediaFormat f = ex.getTrackFormat(i);
-                String mime = f.getString(MediaFormat.KEY_MIME);
-                if (mime == null) continue;
-                if (mime.startsWith("video/") && vTrack < 0) {
-                    vTrack = i;
-                    vFmt = f;
-                } else if (mime.startsWith("audio/") && aTrack < 0) {
-                    aTrack = i;
-                    aFmt = f;
-                }
-            }
-            if (vTrack < 0 && aTrack < 0) return false;
-            // MP4 只装 H.264 / HEVC；其他视频编码保持 TS 兜底
-            if (vFmt != null) {
-                String m = vFmt.getString(MediaFormat.KEY_MIME);
-                if (!"video/avc".equals(m) && !"video/hevc".equals(m)) return false;
-            }
-            // 音频不是 AAC 就只封装视频轨
-            if (aFmt != null && !"audio/mp4a-latm"
-                    .equals(aFmt.getString(MediaFormat.KEY_MIME))) {
-                aFmt = null;
-                aTrack = -1;
-            }
-
-            mux = new MediaMuxer(mp4Path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
-            int vIdx = vTrack >= 0 ? mux.addTrack(vFmt) : -1;
-            int aIdx = aTrack >= 0 ? mux.addTrack(aFmt) : -1;
-            mux.start();
-
-            if (vTrack >= 0) {
-                ex.selectTrack(vTrack);
-                pump(ex, mux, vIdx);
-            }
-            if (aTrack >= 0) {
-                if (vTrack >= 0) ex.unselectTrack(vTrack);
-                ex.selectTrack(aTrack);
-                ex.seekTo(0, MediaExtractor.SEEK_TO_CLOSEST_SYNC);
-                pump(ex, mux, aIdx);
-            }
-            mux.stop();
-            return true;
-        } catch (Throwable t) {
-            Log.w("HlsDownloader", "remux failed: " + t);
-            return false;
-        } finally {
-            try {
-                ex.release();
-            } catch (Exception ignored) {
-            }
-            if (mux != null) {
-                try {
-                    mux.release();
-                } catch (Exception ignored) {
-                }
-            }
-        }
-    }
-
-    /** 把当前选中的轨道逐帧写入 muxer */
-    private static void pump(MediaExtractor ex, MediaMuxer mux, int track) {
-        ByteBuffer buf = ByteBuffer.allocate(2 << 20);
-        MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
-        while (true) {
-            if (ex.getSampleTrackIndex() < 0) break;
-            int size = ex.readSampleData(buf, 0);
-            if (size < 0) break;
-            info.offset = 0;
-            info.size = size;
-            info.presentationTimeUs = ex.getSampleTime();
-            info.flags = ex.getSampleFlags();
-            mux.writeSampleData(track, buf, info);
-            if (!ex.advance()) break;
         }
     }
 
@@ -302,7 +258,9 @@ public final class HlsDownloader {
                 throw new Exception("HTTP " + (resp.code()) + " " + url);
             }
             InputStream in = resp.body().byteStream();
-            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            long declared = resp.body().contentLength();
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(
+                    declared > 0 && declared < (8 << 20) ? (int) declared : 64 * 1024);
             byte[] buf = new byte[64 * 1024];
             int n;
             while ((n = in.read(buf)) > 0) out.write(buf, 0, n);

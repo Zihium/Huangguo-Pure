@@ -53,13 +53,6 @@ public class MinePage extends FrameLayout implements PullRefresh.Refreshable {
         slp.bottomMargin = Ui.dp(c, 8);
         root.addView(settingsRow, slp);
 
-        LinearLayout aboutRow = buildAboutRow(c);
-        LinearLayout.LayoutParams olp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        olp.leftMargin = Ui.dp(c, 16);
-        olp.rightMargin = Ui.dp(c, 16);
-        olp.bottomMargin = Ui.dp(c, 8);
-        root.addView(aboutRow, olp);
 
         // 收藏 / 历史 / 喜欢 / 离线缓存 全部就地切换，不再各开一个页面
         library = new MineLibrary(c);
@@ -141,7 +134,7 @@ public class MinePage extends FrameLayout implements PullRefresh.Refreshable {
         return wrap;
     }
 
-    /** 设置入口：外观 / 软件清理 / 检测更新 都收进设置页了 */
+    /** 设置入口：外观 / 缓存清理 / 检测更新 都收进设置页了 */
     private LinearLayout buildSettingsRow(Context c) {
         LinearLayout wrap = Ui.row(c);
         wrap.setMinimumHeight(Ui.dp(c, 62));
@@ -162,7 +155,7 @@ public class MinePage extends FrameLayout implements PullRefresh.Refreshable {
         tp.leftMargin = Ui.dp(c, 12);
         wrap.addView(texts, tp);
         texts.addView(Ui.bold(c, "设置", 13.5f, Ui.C_TEXT));
-        TextView sub = Ui.text(c, "外观 · 软件清理 · 检测更新", 10.5f, Ui.C_DIM);
+        TextView sub = Ui.text(c, "外观 · 缓存清理 · 检测更新", 10.5f, Ui.C_DIM);
         LinearLayout.LayoutParams sp = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         sp.topMargin = Ui.dp(c, 3);
@@ -265,5 +258,10 @@ public class MinePage extends FrameLayout implements PullRefresh.Refreshable {
         Store.get(getContext()).verifyCacheFilesAsync(() -> {
             if (library != null) library.refresh();
         });
+    }
+
+    /** 返回键：多选中就只退出多选，返回 true 表示这次返回被 consumed */
+    public boolean cancelSelection() {
+        return library != null && library.cancelSelectionIfNeeded();
     }
 }

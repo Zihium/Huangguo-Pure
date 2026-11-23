@@ -30,7 +30,7 @@ public class AboutActivity extends AppCompatActivity {
     /** Telegram 群组邀请链接 */
     public static final String TG_URL = "https://t.me/+pqd3pxZEkrk1N2Q1";
 
-    private static final String LICENSE_TEXT =
+    public static final String LICENSE_TEXT =
             "本项目基于以下开源项目构建，感谢原作者：\n\n"
                     + "AndroidX / Jetpack\n"
                     + "appcompat 1.7.0 · recyclerview 1.3.2 · core 1.13.1\n"
@@ -121,7 +121,7 @@ public class AboutActivity extends AppCompatActivity {
         card.addView(div());
         card.addView(row("TG", "Telegram 群组", "更新通知 · 交流反馈", "", v -> openUrl(TG_URL)));
         card.addView(div());
-        card.addView(row("§", "开源许可", "本项目使用的开源组件", "", v -> showLicense()));
+        card.addView(row("§", "开源许可", "本项目使用的开源组件", "", v -> showLicense(this)));
         card.addView(div());
         card.addView(row("≡", "更新日志", "从 GitHub 仓库实时获取", "",
                 v -> Update.showChangelog(this)));
@@ -202,21 +202,41 @@ public class AboutActivity extends AppCompatActivity {
 
     /** 分享文案：一句话简介 + 开源仓库地址 */
     private String shareText() {
-        return "推荐一个干净好用的黄果短剧第三方客户端 Huangguo Pure："
-                + "无广告、纯本地收藏、液态玻璃界面。开源地址："
-                + GITHUB_URL;
+        return shareText(this);
     }
 
     /** 分享入口：液态玻璃菜单选目标 */
     private void showShareMenu(View anchor) {
+        shareMenu(this, anchor);
+    }
+
+    /** 分享菜单：设置页复用 */
+    public static void shareMenu(final android.app.Activity a, View anchor) {
         GlassMenu.show(anchor, GlassMenu.items(
                 new GlassMenu.Item("💬", "微信好友",
-                        () -> shareTo("com.tencent.mm", null, "微信")),
+                        () -> shareToPkg(a, "com.tencent.mm", "微信")),
                 new GlassMenu.Item("🐧", "QQ",
-                        () -> shareTo("com.tencent.mobileqq", null, "QQ")),
+                        () -> shareToPkg(a, "com.tencent.mobileqq", "QQ")),
                 // 朋友圈接口在部分机型上会静默失败，换成更通用的复制链接
                 new GlassMenu.Item("⧉", "复制分享链接",
-                        () -> Ui.copy(this, shareText(), "分享文案已复制"))));
+                        () -> Ui.copy(a, shareText(a), "分享文案已复制"))));
+    }
+
+    private static void shareToPkg(android.app.Activity a, String pkg, String label) {
+        try {
+            Intent i = new Intent(Intent.ACTION_SEND);
+            i.setType("text/plain");
+            i.setPackage(pkg);
+            i.putExtra(Intent.EXTRA_TEXT, shareText(a));
+            a.startActivity(i);
+        } catch (Exception e) {
+            Toast.makeText(a, "没有安装 " + label, Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    public static String shareText(android.app.Activity a) {
+        return "黄果短剧 · Huangguo Pure：界面干净、没有广告的第三方短剧客户端\n"
+                + GITHUB_URL;
     }
 
     /** 定向分享；目标应用不在时回退系统选择器 */
@@ -243,26 +263,27 @@ public class AboutActivity extends AppCompatActivity {
         }
     }
 
-    /** 开源许可：液态玻璃卡片弹层 */
-    private void showLicense() {
-        Dialog dlg = new Dialog(this);
-        FrameLayout box = new FrameLayout(this);
-        box.setBackground(new GlassDrawable(dp(22)));
-        box.setPadding(dp(18), dp(18), dp(18), dp(12));
+    /** 开源许可弹层：设置页与关于页共用 */
+    public static void showLicense(android.app.Activity a) {
+        Dialog dlg = new Dialog(a);
+        FrameLayout box = new FrameLayout(a);
+        // 玻璃底在深色页面后面几乎透明，正文看不清：改成和「更多」面板一样的不透明卡片
+        box.setBackground(Ui.round(Ui.darkGlass ? 0xFF1B1B1D : 0xFFFFFFFF, Ui.dp(a, 22)));
+        box.setPadding(Ui.dp(a, 18), Ui.dp(a, 18), Ui.dp(a, 18), Ui.dp(a, 12));
 
-        LinearLayout col = Ui.col(this);
-        col.addView(Ui.bold(this, "开源许可", 15f, Ui.C_TEXT));
+        LinearLayout col = Ui.col(a);
+        col.addView(Ui.bold(a, "开源许可", 15f, Ui.C_TEXT));
 
-        TextView body = Ui.text(this, LICENSE_TEXT, 11.5f, Ui.C_SUB);
-        body.setLineSpacing(dp(3), 1f);
-        ScrollView sc = new ScrollView(this);
+        TextView body = Ui.text(a, LICENSE_TEXT, 11.5f, Ui.C_SUB);
+        body.setLineSpacing(Ui.dp(a, 3), 1f);
+        ScrollView sc = new ScrollView(a);
         sc.addView(body);
         col.addView(sc, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(360)));
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(a, 360)));
 
-        TextView close = Ui.bold(this, "我知道了", 12.5f, Ui.C_AMBER);
+        TextView close = Ui.bold(a, "我知道了", 12.5f, Ui.C_AMBER);
         close.setGravity(Gravity.CENTER);
-        close.setPadding(0, dp(12), 0, dp(4));
+        close.setPadding(0, Ui.dp(a, 12), 0, Ui.dp(a, 4));
         close.setClickable(true);
         close.setOnClickListener(v -> dlg.dismiss());
         col.addView(close);

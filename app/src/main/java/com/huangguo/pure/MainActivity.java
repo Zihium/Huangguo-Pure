@@ -240,6 +240,10 @@ public class MainActivity extends AppCompatActivity {
             public void handleOnBackPressed() {
                 if (searchOpen) {
                     closeSearch();
+                } else if (current == pages.length - 1
+                        && pages[current] instanceof MinePage
+                        && ((MinePage) pages[current]).cancelSelection()) {
+                    // 多选状态：返回键只退出多选，不切页
                 } else if (current != 0) {
                     select(0);
                 } else {
@@ -255,6 +259,8 @@ public class MainActivity extends AppCompatActivity {
      * 24 小时内只跑一次，放在启动后 1.5 秒的空闲窗口里，不挡首屏。
      */
     private void dailyCacheUpkeep() {
+        // 每次启动都跑：只列目录、删过期临时分片与超限播放副本，开销在后台线程
+        CacheJanitor.sweep(this);
         try {
             final android.content.SharedPreferences sp =
                     getSharedPreferences("hg_client", MODE_PRIVATE);

@@ -13,13 +13,14 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import androidx.appcompat.app.AppCompatActivity;
 
 /**
- * 设置页：外观 / 软件清理 / 检测更新 / 自动检测更新 / 版本。
+ * 设置页：外观 / 缓存清理 / 检测更新 / 自动检测更新 / 版本。
  *
- * 外观与软件清理从「我的」迁到这儿，我的页只留一个入口。
+ * 外观与缓存清理从「我的」迁到这儿，我的页只留一个入口。
  * 外观改动只写 Theme 偏好，回主界面时由 MainActivity.onResume 检测到配色不一致再 recreate。
  */
 public class SettingsActivity extends AppCompatActivity {
@@ -74,19 +75,34 @@ public class SettingsActivity extends AppCompatActivity {
         card.addView(divider());
         card.addView(autoRow());
 
-        LinearLayout card2 = Ui.col(this);
-        card2.setPadding(Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4));
-        card2.setBackground(new GlassDrawable(Ui.dp(this, 20)));
-        LinearLayout.LayoutParams c2 = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+        LinearLayout card3 = Ui.col(this);
+        card3.setPadding(Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4));
+        card3.setBackground(new GlassDrawable(Ui.dp(this, 20)));
+        LinearLayout.LayoutParams c3 = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        c2.leftMargin = Ui.dp(this, 16);
-        c2.rightMargin = Ui.dp(this, 16);
-        c2.topMargin = Ui.dp(this, 12);
-        content.addView(card2, c2);
-        card2.addView(versionRow());
+        c3.leftMargin = Ui.dp(this, 16);
+        c3.rightMargin = Ui.dp(this, 16);
+        c3.topMargin = Ui.dp(this, 12);
+        content.addView(card3, c3);
+        card3.addView(aboutVersionRow());
+        card3.addView(divider());
+        card3.addView(aboutInfoRow("GH", "GitHub", "源码仓库", "",
+                v -> openUrl(AboutActivity.GITHUB_URL)));
+        card3.addView(divider());
+        card3.addView(aboutInfoRow("TG", "Telegram 群组", "更新通知 · 交流反馈", "",
+                v -> openUrl(AboutActivity.TG_URL)));
+        card3.addView(divider());
+        card3.addView(aboutInfoRow("§", "开源许可", "本项目使用的开源组件", "",
+                v -> AboutActivity.showLicense(this)));
+        card3.addView(divider());
+        card3.addView(aboutInfoRow("≡", "更新日志", "从 GitHub 仓库实时获取", "",
+                v -> Update.showChangelog(this)));
+        card3.addView(divider());
+        card3.addView(aboutInfoRow("⇗", "分享给好友", "微信 · QQ · 复制链接", "",
+                v -> AboutActivity.shareMenu(this, v)));
 
         TextView foot = Ui.text(this,
-                "Huangguo Pure · 每日自动检测可在上方关闭", 10.5f, Ui.C_DIM);
+                "Huangguo Pure · 非官方第三方客户端", 10.5f, Ui.C_DIM);
         foot.setGravity(Gravity.CENTER);
         foot.setPadding(0, Ui.dp(this, 24), 0, Ui.dp(this, 24));
         content.addView(foot);
@@ -124,6 +140,47 @@ public class SettingsActivity extends AppCompatActivity {
                 ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 54), Gravity.BOTTOM));
         root.addView(wrap, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, barH, Gravity.TOP));
+    }
+
+    // ------------------------------------------------------------------ 关于（从独立页面并入）
+
+    private LinearLayout aboutVersionRow() {
+        String ver = "未知";
+        try {
+            ver = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Exception ignored) {
+        }
+        LinearLayout wrap = baseRow();
+        addGlyph(wrap, "i");
+        texts(wrap, "版本", "Huangguo Pure 纯净客户端");
+        wrap.addView(pill("v" + ver));
+        return wrap;
+    }
+
+    private LinearLayout aboutInfoRow(String glyph, String title, String sub, String right,
+                                      View.OnClickListener click) {
+        LinearLayout wrap = baseRow();
+        addGlyph(wrap, glyph);
+        texts(wrap, title, sub);
+        if (right != null && !right.isEmpty()) wrap.addView(pill(right));
+        TextView arrow = Ui.text(this, "›", 15f, Ui.C_DIM);
+        LinearLayout.LayoutParams ap = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        ap.leftMargin = Ui.dp(this, 8);
+        wrap.addView(arrow, ap);
+        if (click != null) {
+            wrap.setClickable(true);
+            wrap.setOnClickListener(click);
+        }
+        return wrap;
+    }
+
+    private void openUrl(String url) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url)));
+        } catch (Exception e) {
+            Toast.makeText(this, "没有可用的浏览器", Toast.LENGTH_SHORT).show();
+        }
     }
 
     // ------------------------------------------------------------------ 行
@@ -205,13 +262,13 @@ public class SettingsActivity extends AppCompatActivity {
         final LinearLayout wrap = baseRow();
         addGlyph(wrap, "⌫");
         // 副标题直接给出缓存视频落盘位置，找文件不用猜
-        texts(wrap, "软件清理", "缓存视频：" + MediaSave.downloadRootLabel());
+        texts(wrap, "缓存清理", "缓存视频：" + MediaSave.downloadRootLabel());
         TextView arrow = Ui.text(this, "›", 15f, Ui.C_DIM);
         wrap.addView(arrow);
         wrap.setClickable(true);
         wrap.setOnClickListener(v -> GlassMenu.show(wrap, GlassMenu.items(
-                new GlassMenu.Item("↺", "清理缓存", () -> CleanHelper.showClearCache(this)),
-                new GlassMenu.Item("⤓", "清理下载文件", () -> CleanHelper.showDownloads(this)))));
+                new GlassMenu.Item("↺", "清理应用缓存", () -> CleanHelper.showClearCache(this)),
+                new GlassMenu.Item("⤓", "删除已缓存视频", () -> CleanHelper.showDownloads(this)))));
         return wrap;
     }
 

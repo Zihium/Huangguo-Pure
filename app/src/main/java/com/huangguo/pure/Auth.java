@@ -63,6 +63,14 @@ public final class Auth {
         sp.edit().clear().apply();
     }
 
+    /** 服务端判定 token 失效：只清 token，保留昵称头像，返回 true 表示原本是登录态 */
+    public static boolean invalidate() {
+        if (sp == null) return false;
+        boolean had = loggedIn();
+        if (had) sp.edit().remove("token").apply();
+        return had;
+    }
+
     /** 上次成功同步到账号的时间（0 = 从未同步） */
     public static long syncedAt() {
         return sp == null ? 0L : sp.getLong("synced_at", 0L);
