@@ -65,14 +65,15 @@ public final class CastSession {
                 && !device.renderingUrl.isEmpty() && lastVol >= 0;
     }
 
-    /** 开始投屏：推地址 → 播 → 启动轮询 */
+    /** 开始投屏：推地址 → 播 → 启动轮询。切集复用时保留当前音量，不重置回 35 */
     public static void start(final Dlna.Device dev, final String url, final String name) {
+        final int keepVol = lastVol;
         device = dev;
         title = name == null ? "" : name;
         lastState = "";
         lastPos = 0L;
         lastDur = 0L;
-        lastVol = -1;
+        lastVol = keepVol;
         running = true;
         startPolling();
         new Thread(() -> {
@@ -84,7 +85,8 @@ public final class CastSession {
                     return;
                 }
                 Dlna.play(dev);
-                Dlna.setVolume(dev, 35);
+                // 第一次投才把音量拨到 35；切集/重连沿用电视当前音量
+                if (keepVol < 0) Dlna.setVolume(dev, 35);
             } catch (Throwable t) {
                 fail("投屏失败：" + t.getClass().getSimpleName());
             }
@@ -179,9 +181,13 @@ public final class CastSession {
     public static void toggle() {
         Dlna.Device d = device;
         if (d == null) return;
-        final String st = lastState;
+        final boolean wasPlaying = Dlna.PLAYING.equals(lastState);
+        // 先按「已经切了」更新界面：轮询要 1.5 秒才回来，不乐观更新的话
+        // 点完暂停键一两秒内看不出任何反应，会以为按钮坏了
+        lastState = wasPlaying ? Dlna.PAUSED : Dlna.PLAYING;
+        notifyState();
         new Thread(() -> {
-            if (Dlna.PLAYING.equals(st)) Dlna.pause(d);
+            if (wasPlaying) Dlna.pause(d);
             else Dlna.play(d);
         }, "cast-toggle").start();
     }
@@ -189,6 +195,8 @@ public final class CastSession {
     public static void seekTo(final long sec) {
         final Dlna.Device d = device;
         if (d == null) return;
+        lastPos = sec;
+        notifyState();
         new Thread(() -> Dlna.seek(d, sec), "cast-seek").start();
     }
 
@@ -196,14 +204,31 @@ public final class CastSession {
         final Dlna.Device d = device;
         if (d == null) return;
         final int base = lastVol < 0 ? 30 : lastVol;
-        new Thread(() -> Dlna.setVolume(d, Math.min(100, base + 10)), "cast-vol").start();
+        final int target = Math.min(100, base + 10);
+        lastVol = target;
+        notifyState();
+        new Thread(() -> Dlna.setVolume(d, target), "cast-vol").start();
     }
 
     public static void volumeDown() {
         final Dlna.Device d = device;
         if (d == null) return;
         final int base = lastVol < 0 ? 30 : lastVol;
-        new Thread(() -> Dlna.setVolume(d, Math.max(0, base - 10)), "cast-vol").start();
+        final int target = Math.max(0, base - 10);
+        lastVol = target;
+        notifyState();
+        new Thread(() -> Dlna.setVolume(d, target), "cast-vol").start();
+    }
+
+    /** 把当前缓存的状态推给界面（乐观更新用，不必等下一轮轮询） */
+    private static void notifyState() {
+        final String s = lastState;
+        final long p = lastPos;
+        final long d = lastDur;
+        final int v = lastVol;
+        MAIN.post(() -> {
+            if (listener != null) listener.onCastState(true, s, p, d, v);
+        });
     }
 
     public static synchronized String stateText() {

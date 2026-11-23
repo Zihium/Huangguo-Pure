@@ -138,9 +138,13 @@ public final class Dlna {
                     }
                     String resp = new String(r.getData(), 0, r.getLength(), "UTF-8");
                     String loc = header(resp, "LOCATION");
+                    android.util.Log.i("HgCast", "SSDP from " + r.getAddress().getHostAddress()
+                            + "  LOCATION=" + loc);
                     if (loc == null || loc.isEmpty() || seen.contains(loc)) continue;
                     seen.add(loc);
                     Device d = describe(loc);
+                    android.util.Log.i("HgCast", "describe " + loc + " -> "
+                            + (d == null ? "null" : d.name + " ctrl=" + d.controlUrl));
                     if (d == null || d.controlUrl == null || d.controlUrl.isEmpty()) continue;
                     boolean dup = false;
                     for (Device exist : out) {
@@ -243,14 +247,21 @@ public final class Dlna {
             c = (HttpURLConnection) url.openConnection();
             c.setConnectTimeout(timeout);
             c.setReadTimeout(timeout);
+            c.setRequestMethod("GET");
             c.setRequestProperty("User-Agent", "Android/1.0 UPnP/1.1 Huangguo/1.0");
+            c.setRequestProperty("Connection", "close");
+            if (c.getResponseCode() != 200) {
+                android.util.Log.w("HgCast", "fetch " + urlStr + " -> HTTP " + c.getResponseCode());
+                return null;
+            }
             BufferedReader r = new BufferedReader(new InputStreamReader(c.getInputStream(), "UTF-8"));
             StringBuilder sb = new StringBuilder();
             String line;
-            while ((line = r.readLine()) != null) sb.append(line);
+            while ((line = r.readLine()) != null) sb.append(line).append('\n');
             r.close();
             return sb.toString();
         } catch (Throwable t) {
+            android.util.Log.w("HgCast", "fetch " + urlStr + " failed: " + t);
             return null;
         } finally {
             if (c != null) c.disconnect();
@@ -307,7 +318,13 @@ public final class Dlna {
         String cur = pick(resp, "RelTime");
         String dur = pick(resp, "TrackDuration");
         if (cur.isEmpty() && dur.isEmpty()) return null;
-        return new long[]{parseTime(cur), parseTime(dur)};
+        long total = parseTime(dur);
+        if (total <= 0) {
+            // 不少电视的 TrackDuration 直接给 00:00:00，时长藏在 GetMediaInfo 里
+            String mi = soapRaw(dev.controlUrl, "GetMediaInfo", "<InstanceID>0</InstanceID>");
+            if (mi != null) total = parseTime(pick(mi, "MediaDuration"));
+        }
+        return new long[]{parseTime(cur), total};
     }
 
     /** 取音量 0–100，失败返回 -1 */

@@ -38,6 +38,7 @@ import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
+import android.widget.Toast;
 
 import androidx.annotation.NonNull;
 import androidx.core.view.WindowCompat;
@@ -3891,37 +3892,62 @@ public class PlayerActivity extends Activity {
         choiceLayer.animate().alpha(0f).setDuration(140).start();
     }
 
+    /**
+     * 把选择弹层复位并弹出来。
+     * hideChoice 会把 alpha 淡到 0、卡片下移 400dp，然后 GONE；
+     * 直接 setVisibility(VISIBLE) 会得到一个全透明、卡片在屏幕外的「幽灵」弹窗
+     * —— 第二次点投屏时看不到任何内容就是这么来的。
+     */
+    private void revealChoice() {
+        if (choiceLayer == null || choiceCard == null) return;
+        choiceLayer.animate().cancel();
+        choiceCard.animate().cancel();
+        choiceCard.setTranslationY(Ui.dp(this, 240));
+        choiceLayer.setAlpha(0f);
+        choiceLayer.setVisibility(View.VISIBLE);
+        choiceLayer.bringToFront();
+        choiceLayer.animate().alpha(1f).setDuration(140).start();
+        choiceCard.animate().translationY(0f).setDuration(200).start();
+    }
+
     private interface IntPick {
         void onPick(int index);
     }
 
     private final java.util.List<Dlna.Device> castDevices = new java.util.ArrayList<>();
+    /** 上一次搜到的设备：再点投屏时先把它铺出来，用户不用干等新一轮搜索 */
+    private static final java.util.List<Dlna.Device> castLastDevices =
+            new java.util.ArrayList<>();
 
     private void showCastSheet() {
         hideMore();
         if (choiceLayer == null || choiceList == null) return;
-        choiceLayer.setVisibility(View.VISIBLE);
-        choiceLayer.bringToFront();
+        revealChoice();
         choiceTitle.setText("投屏到");
         castDevices.clear();
-        renderCastSheet(null, true);
+        castDevices.addAll(castLastDevices);
+        renderCastSheet(castDevices.isEmpty() ? null : castDevices, true);
         searchCastDevices();
     }
 
     private int castSearchGen = 0;
 
-    /** 搜索设备；刷新按钮也走这里，每次都从干净列表重新来 */
+    /** 搜索设备；刷新按钮也走这里。列表先留着，搜到新的再整表替换 */
     private void searchCastDevices() {
         final int gen = ++castSearchGen;
-        castDevices.clear();
-        renderCastSheet(null, true);
-        flashTip("正在搜索投屏设备…", 1200);
+        renderCastSheet(castDevices.isEmpty() ? null : castDevices, true);
         Dlna.discover(this, (list, done) -> runOnUiThread(() -> {
             if (gen != castSearchGen) return;
             if (choiceLayer == null || choiceLayer.getVisibility() != View.VISIBLE) return;
             if (list != null && !list.isEmpty()) {
                 castDevices.clear();
                 castDevices.addAll(list);
+                castLastDevices.clear();
+                castLastDevices.addAll(list);
+            }
+            // 搜索结束仍为空、但手上有上一次的结果：留着旧的，别把列表清空
+            if (done && castDevices.isEmpty() && !castLastDevices.isEmpty()) {
+                castDevices.addAll(castLastDevices);
             }
             renderCastSheet(done ? castDevices : (list == null ? null : list), !done);
         }));
@@ -3933,8 +3959,9 @@ public class PlayerActivity extends Activity {
         boolean empty = devices == null || devices.isEmpty();
 
         TextView status = Ui.text(this,
-                searching ? "正在搜索同一 Wi-Fi 下的设备…"
-                        : (empty ? "没搜到设备" : "点一台设备开始投屏"),
+                searching
+                        ? (empty ? "正在搜索同一 Wi-Fi 下的设备…" : "正在刷新，下面是上次搜到的")
+                        : (empty ? "没搜到设备，点「刷新」再试" : "点一台设备开始投屏"),
                 12f, Ui.C_SUB);
         status.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams sp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
@@ -3978,15 +4005,23 @@ public class PlayerActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         op.topMargin = Ui.dp(this, 14);
         TextView refresh = castPill("刷新", Ui.C_AMBER, true);
-        refresh.setOnClickListener(v -> searchCastDevices());
+        refresh.setOnClickListener(v -> {
+            // 弹窗内文字变化不明显，补一个 Toast 让「点了确实在搜」看得见
+            Toast.makeText(this, "正在重新搜索投屏设备…", Toast.LENGTH_SHORT).show();
+            searchCastDevices();
+        });
         ops.addView(refresh);
         TextView help = castPill("查不到设备？", Ui.C_SUB, false);
         LinearLayout.LayoutParams hp = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
                 Ui.dp(this, 34));
         hp.leftMargin = Ui.dp(this, 10);
-        help.setOnClickListener(v -> flashTip(
-                "确认手机和电视连的是同一个 Wi-Fi；电视要开着投屏/DLNA（小米电视在 设置-网络-投屏 里打开）",
-                6000));
+        // 弹窗是全屏遮罩，flashTip 会被压在下面看不见，这里用 Toast 顶到最上层
+        help.setOnClickListener(v -> Toast.makeText(this,
+                "1. 手机和电视要连同一个 Wi-Fi\n"
+                        + "2. 电视要开着投屏 / DLNA（小米电视在 设置 → 网络 → 投屏 里打开）\n"
+                        + "3. 电脑防火墙要放行 1900/UDP 和上面的 HTTP 端口\n"
+                        + "4. 点「刷新」再搜一次",
+                Toast.LENGTH_LONG).show());
         ops.addView(help, hp);
         choiceList.addView(ops, op);
     }
@@ -4126,7 +4161,7 @@ public class PlayerActivity extends Activity {
         card.addView(castRemoteState, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // 大播放 / 暂停键
+        // 大播放 / 暂停键，左右各一个切集键
         FrameLayout playWrap = new FrameLayout(this);
         playWrap.setBackground(Ui.round(Ui.C_AMBER, Ui.dp(this, 34)));
         playWrap.setClickable(true);
@@ -4136,11 +4171,30 @@ public class PlayerActivity extends Activity {
         playWrap.addView(castPlayBtn, new FrameLayout.LayoutParams(
                 Ui.dp(this, 30), Ui.dp(this, 30), Gravity.CENTER));
         playWrap.setOnClickListener(v -> CastSession.toggle());
-        LinearLayout.LayoutParams pw = Ui.lp(Ui.dp(this, 68), Ui.dp(this, 68));
-        pw.gravity = Gravity.CENTER_HORIZONTAL;
-        pw.topMargin = Ui.dp(this, 10);
-        pw.bottomMargin = Ui.dp(this, 6);
-        card.addView(playWrap, pw);
+
+        LinearLayout transport = Ui.row(this);
+        transport.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams trp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        trp.topMargin = Ui.dp(this, 10);
+        trp.bottomMargin = Ui.dp(this, 6);
+        card.addView(transport, trp);
+
+        TextView prevEp = castPill("上一集", Ui.C_TEXT, false);
+        prevEp.setOnClickListener(v -> castSwitchEpisode(-1));
+        LinearLayout.LayoutParams prevLp = Ui.lp(0, Ui.dp(this, 36));
+        prevLp.weight = 1f;
+        prevLp.rightMargin = Ui.dp(this, 12);
+        transport.addView(prevEp, prevLp);
+
+        transport.addView(playWrap, Ui.lp(Ui.dp(this, 68), Ui.dp(this, 68)));
+
+        TextView nextEp = castPill("下一集", Ui.C_TEXT, false);
+        nextEp.setOnClickListener(v -> castSwitchEpisode(1));
+        LinearLayout.LayoutParams nextLp = Ui.lp(0, Ui.dp(this, 36));
+        nextLp.weight = 1f;
+        nextLp.leftMargin = Ui.dp(this, 12);
+        transport.addView(nextEp, nextLp);
 
         // 进度
         castSeek = new SeekBar(this);
@@ -4170,7 +4224,7 @@ public class PlayerActivity extends Activity {
             @Override
             public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
                 if (!fromUser || castSeeking) return;
-                long dur = CastSession.durationSec();
+                long dur = castDur();
                 if (castSeekNow != null && dur > 0) {
                     castSeekNow.setText(Ui.hhmmss(dur * progress / 1000L));
                 }
@@ -4184,7 +4238,7 @@ public class PlayerActivity extends Activity {
             @Override
             public void onStopTrackingTouch(SeekBar bar) {
                 castSeeking = false;
-                long dur = CastSession.durationSec();
+                long dur = castDur();
                 if (dur > 0) CastSession.seekTo(dur * bar.getProgress() / 1000L);
             }
         });
@@ -4262,6 +4316,50 @@ public class PlayerActivity extends Activity {
         card.addView(bottom, bp);
     }
 
+    /**
+     * 遥控器里的上一集 / 下一集：拿新地址重新推给电视。
+     * 手机上本地播放器是暂停的，所以这里不碰 player，只更新集号与推流。
+     */
+    private void castSwitchEpisode(final int delta) {
+        if (!CastSession.isCasting()) return;
+        final int target = ep + delta;
+        if (target < 1) {
+            flashTip("已是第一集", 1400);
+            return;
+        }
+        if (epCount > 0 && target > epCount) {
+            flashTip("已是最后一集", 1400);
+            return;
+        }
+        flashTip("正在切到第 " + target + " 集…", 1600);
+        Api.playback(videoId, target, new Api.Cb<String>() {
+            @Override
+            public void ok(String url) {
+                if (url == null || url.isEmpty()) {
+                    runOnUiThread(() -> flashTip("这一集拿不到播放地址", 1800));
+                    return;
+                }
+                runOnUiThread(() -> {
+                    ep = target;
+                    currentUrl = url;
+                    setEpTitle(target);
+                    updateCastRemote(0L, 0L, CastSession.volume());
+                    Dlna.Device d = CastSession.device();
+                    if (d != null) {
+                        CastSession.start(d, url,
+                                dramaTitle == null ? "" : dramaTitle);
+                    }
+                    flashTip("已切到第 " + target + " 集", 1600);
+                });
+            }
+
+            @Override
+            public void err(String msg) {
+                runOnUiThread(() -> flashTip("切集失败：" + msg, 1800));
+            }
+        });
+    }
+
     private void showCastRemote() {
         if (castRemote == null) return;
         castRemoteOpen = true;
@@ -4279,21 +4377,37 @@ public class PlayerActivity extends Activity {
         if (castRemote != null) castRemote.setVisibility(View.GONE);
     }
 
+    /** 电视报的总时长；报 0 就用本地解析到的时长兜底，保证进度条可拖 */
+    private long castDur() {
+        long d = CastSession.durationSec();
+        if (d <= 0 && durationMs > 0) d = durationMs / 1000L;
+        return d;
+    }
+
     private void updateCastRemote(long posSec, long durSec, int volume) {
+        // 有些电视不给总时长（TrackDuration 返回 00:00:00），进度条就废了。
+        // 投屏前本地播放器已经解析过这条视频，用它的时长兜底
+        long dur = durSec;
+        if (dur <= 0 && durationMs > 0) dur = durationMs / 1000L;
         if (castRemoteState != null) {
             castRemoteState.setText(castLost ? "连接已断开"
                     : (CastSession.stateText() + " · " + CastSession.deviceName()));
+        }
+        // 标题带上当前集号，切集后一眼能看到推的是哪一集
+        if (castRemoteTitle != null && CastSession.isCasting()) {
+            castRemoteTitle.setText("遥控 · 第 " + ep + " 集 · "
+                    + CastSession.deviceName());
         }
         if (castPlayBtn != null) {
             castPlayBtn.setImageResource(CastSession.playing()
                     ? R.drawable.ic_pause : R.drawable.ic_play);
         }
-        if (castSeek != null && !castSeeking && durSec > 0) {
-            int prog = (int) Math.min(1000, posSec * 1000 / durSec);
+        if (castSeek != null && !castSeeking && dur > 0) {
+            int prog = (int) Math.min(1000, posSec * 1000 / dur);
             castSeek.setProgress(prog);
         }
         if (castSeekNow != null) castSeekNow.setText(Ui.hhmmss(posSec));
-        if (castSeekTotal != null && durSec > 0) castSeekTotal.setText(Ui.hhmmss(durSec));
+        if (castSeekTotal != null && dur > 0) castSeekTotal.setText(Ui.hhmmss(dur));
         if (castVolText != null) {
             castVolText.setText(volume < 0 ? "这台设备不支持音量" : "音量 " + volume + "%");
         }
