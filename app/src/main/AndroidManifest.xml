@@ -3,6 +3,9 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- 投屏 SSDP 发现需要组播锁，否则收不到 239.255.255.250 的设备响应 -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- 长按锁定倍速等操作的触感反馈 -->
     <uses-permission android:name="android.permission.VIBRATE" />

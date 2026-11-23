@@ -3876,7 +3876,7 @@ public class PlayerActivity extends Activity {
         showChoiceSheet("投屏到", new String[]{"正在搜索设备…"}, -1, index -> {
         });
         flashTip("正在搜索投屏设备…", 1600);
-        Dlna.discover((list, done) -> runOnUiThread(() -> {
+        Dlna.discover(this, (list, done) -> runOnUiThread(() -> {
             if (list == null || list.isEmpty()) {
                 if (done && choiceLayer != null
                         && choiceLayer.getVisibility() == View.VISIBLE) {
