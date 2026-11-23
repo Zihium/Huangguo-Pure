@@ -250,6 +250,22 @@ public class PlayerActivity extends Activity {
     private int localRetries = 0;
     private boolean unlockHinted = false;
     private FrameLayout shareLayer;
+
+    // 投屏：状态条 + 遥控器面板
+    private LinearLayout castBar;
+    private TextView castBarText;
+    private FrameLayout castRemote;
+    private boolean castRemoteOpen = false;
+    private TextView castRemoteTitle;
+    private TextView castRemoteState;
+    private ImageView castPlayBtn;
+    private SeekBar castSeek;
+    private TextView castSeekNow;
+    private TextView castSeekTotal;
+    private TextView castVolText;
+    private boolean castSeeking = false;
+    private boolean castLost = false;
+
     private TextureView nextPreview;
     private TextureView prevPreview;
     private boolean favAligned = false;
@@ -480,6 +496,11 @@ public class PlayerActivity extends Activity {
         root.postDelayed(this::preloadNext, 1200L);
         ui.removeCallbacks(rotTask);
         ui.postDelayed(rotTask, 60_000L);
+
+        // 进来时如果正在投屏，状态条和遥控器要能立刻接上
+        CastSession.setListener(castListener);
+        updateCastBar();
+        if (castRemoteOpen) showCastRemote();
     }
 
     // ================================================================ 界面
@@ -623,6 +644,8 @@ public class PlayerActivity extends Activity {
         buildChoiceSheet();
         buildDownloadSheet();
         buildSpeedPop();
+        buildCastBar();
+        buildCastRemote();
 
         installInsets();
         videoView.post(this::applyVideoAspect);
@@ -631,6 +654,8 @@ public class PlayerActivity extends Activity {
             if (!isLandscape()) layoutPortraitVideo();
         });
         syncCenter();
+        updateCastBar();
+        if (castRemoteOpen) showCastRemote();
     }
 
     /**
@@ -1676,6 +1701,8 @@ public class PlayerActivity extends Activity {
         saveHistory();
         ui.removeCallbacksAndMessages(null);
         if (speedAnim != null) speedAnim.cancel();
+        // 只摘监听，不停止投屏：用户可能只是退出播放页，电视那边继续放
+        CastSession.setListener(null);
         if (player != null) {
             player.release();
             player = null;
@@ -3872,36 +3899,404 @@ public class PlayerActivity extends Activity {
 
     private void showCastSheet() {
         hideMore();
+        if (choiceLayer == null || choiceList == null) return;
+        choiceLayer.setVisibility(View.VISIBLE);
+        choiceLayer.bringToFront();
+        choiceTitle.setText("投屏到");
         castDevices.clear();
-        showChoiceSheet("投屏到", new String[]{"正在搜索设备…"}, -1, index -> {
-        });
-        flashTip("正在搜索投屏设备…", 1600);
+        renderCastSheet(null, true);
+        searchCastDevices();
+    }
+
+    private int castSearchGen = 0;
+
+    /** 搜索设备；刷新按钮也走这里，每次都从干净列表重新来 */
+    private void searchCastDevices() {
+        final int gen = ++castSearchGen;
+        castDevices.clear();
+        renderCastSheet(null, true);
+        flashTip("正在搜索投屏设备…", 1200);
         Dlna.discover(this, (list, done) -> runOnUiThread(() -> {
-            if (list == null || list.isEmpty()) {
-                if (done && choiceLayer != null
-                        && choiceLayer.getVisibility() == View.VISIBLE) {
-                    showChoiceSheet("投屏到",
-                            new String[]{"没搜到设备，确认电视与手机在同一 Wi-Fi"}, -1,
-                            index -> {
-                            });
+            if (gen != castSearchGen) return;
+            if (choiceLayer == null || choiceLayer.getVisibility() != View.VISIBLE) return;
+            if (list != null && !list.isEmpty()) {
+                castDevices.clear();
+                castDevices.addAll(list);
+            }
+            renderCastSheet(done ? castDevices : (list == null ? null : list), !done);
+        }));
+    }
+
+    private void renderCastSheet(List<Dlna.Device> devices, boolean searching) {
+        if (choiceList == null) return;
+        choiceList.removeAllViews();
+        boolean empty = devices == null || devices.isEmpty();
+
+        TextView status = Ui.text(this,
+                searching ? "正在搜索同一 Wi-Fi 下的设备…"
+                        : (empty ? "没搜到设备" : "点一台设备开始投屏"),
+                12f, Ui.C_SUB);
+        status.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams sp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        sp.topMargin = Ui.dp(this, 8);
+        sp.bottomMargin = Ui.dp(this, 6);
+        choiceList.addView(status, sp);
+
+        if (!empty) {
+            for (final Dlna.Device d : devices) {
+                LinearLayout row = Ui.row(this);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setPadding(Ui.dp(this, 14), Ui.dp(this, 12),
+                        Ui.dp(this, 14), Ui.dp(this, 12));
+                row.setBackground(Ui.subtle(this, Ui.dp(this, 12)));
+                row.setClickable(true);
+                ImageView ic = new ImageView(this);
+                ic.setImageResource(R.drawable.ic_cast);
+                ic.setColorFilter(Ui.C_AMBER);
+                row.addView(ic, Ui.lp(Ui.dp(this, 20), Ui.dp(this, 20)));
+                TextView name = Ui.bold(this, d.label(), 13.5f, Ui.C_TEXT);
+                name.setSingleLine(true);
+                name.setEllipsize(TextUtils.TruncateAt.END);
+                LinearLayout.LayoutParams np = Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
+                np.weight = 1f;
+                np.leftMargin = Ui.dp(this, 10);
+                row.addView(name, np);
+                TextView go = Ui.text(this, "投这里", 11.5f, Ui.C_AMBER);
+                row.addView(go);
+                row.setOnClickListener(v -> startCastTo(d));
+                LinearLayout.LayoutParams rp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+                rp.topMargin = Ui.dp(this, 8);
+                choiceList.addView(row, rp);
+            }
+        }
+
+        LinearLayout ops = Ui.row(this);
+        ops.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams op = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        op.topMargin = Ui.dp(this, 14);
+        TextView refresh = castPill("刷新", Ui.C_AMBER, true);
+        refresh.setOnClickListener(v -> searchCastDevices());
+        ops.addView(refresh);
+        TextView help = castPill("查不到设备？", Ui.C_SUB, false);
+        LinearLayout.LayoutParams hp = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
+                Ui.dp(this, 34));
+        hp.leftMargin = Ui.dp(this, 10);
+        help.setOnClickListener(v -> flashTip(
+                "确认手机和电视连的是同一个 Wi-Fi；电视要开着投屏/DLNA（小米电视在 设置-网络-投屏 里打开）",
+                6000));
+        ops.addView(help, hp);
+        choiceList.addView(ops, op);
+    }
+
+    private TextView castPill(String text, int color, boolean primary) {
+        TextView b = Ui.bold(this, text, 12f, color);
+        b.setGravity(Gravity.CENTER);
+        b.setPadding(Ui.dp(this, 16), 0, Ui.dp(this, 16), 0);
+        b.setBackground(primary
+                ? Ui.stroke(0x33F5B942, 0x80F5B942, Ui.dp(this, 16), 1)
+                : Ui.stroke(Ui.chipFill(), Ui.chipStroke(), Ui.dp(this, 16), 1));
+        b.setClickable(true);
+        b.setLayoutParams(Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 34)));
+        return b;
+    }
+
+    private void startCastTo(Dlna.Device d) {
+        String url = currentUrl;
+        if (url == null || url.isEmpty()) {
+            flashTip("还没有可投的播放地址", 1400);
+            return;
+        }
+        hideChoice();
+        castLost = false;
+        CastSession.setListener(castListener);
+        CastSession.start(d, url, dramaTitle);
+        // 手机上先停住，免得两边同时出声
+        if (player != null) player.pause();
+        updateCastBar();
+        flashTip("正在投到 " + d.label(), 1800);
+        showCastRemote();
+    }
+
+    // ================================================================ 投屏状态条 / 遥控器
+
+    private final CastSession.Listener castListener = new CastSession.Listener() {
+        @Override
+        public void onCastState(boolean connected, String state, long posSec,
+                                long durSec, int volume) {
+            castLost = false;
+            updateCastBar();
+            updateCastRemote(posSec, durSec, volume);
+        }
+
+        @Override
+        public void onCastLost(String deviceName) {
+            castLost = true;
+            updateCastBar();
+            flashTip("和 " + deviceName + " 的连接断了，点状态条可重连", 2600);
+        }
+    };
+
+    private void buildCastBar() {
+        castBar = Ui.row(this);
+        castBar.setGravity(Gravity.CENTER_VERTICAL);
+        castBar.setBackground(Ui.round(0xCC000000, Ui.dp(this, 14)));
+        castBar.setPadding(Ui.dp(this, 12), Ui.dp(this, 6),
+                Ui.dp(this, 12), Ui.dp(this, 6));
+        castBar.setVisibility(View.GONE);
+        castBar.setClickable(true);
+        castBar.setOnClickListener(v -> {
+            if (CastSession.isCasting()) showCastRemote();
+            else showCastSheet();
+        });
+
+        ImageView dot = new ImageView(this);
+        dot.setImageResource(R.drawable.ic_cast);
+        dot.setColorFilter(Ui.C_AMBER);
+        castBar.addView(dot, Ui.lp(Ui.dp(this, 16), Ui.dp(this, 16)));
+
+        castBarText = Ui.text(this, "", 11.5f, 0xFFFFFFFF);
+        LinearLayout.LayoutParams tp = Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tp.weight = 1f;
+        tp.leftMargin = Ui.dp(this, 8);
+        castBar.addView(castBarText, tp);
+
+        FrameLayout.LayoutParams cbp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 30));
+        cbp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+        cbp.topMargin = (isLandscape() ? Math.max(insetTop, insetTopStable) : insetTop)
+                + Ui.dp(this, isLandscape() ? 56 : 52);
+        root.addView(castBar, cbp);
+    }
+
+    private void updateCastBar() {
+        if (castBar == null) return;
+        if (!CastSession.isCasting()) {
+            castBar.setVisibility(View.GONE);
+            return;
+        }
+        castBar.setVisibility(View.VISIBLE);
+        if (castLost) {
+            castBarText.setText("投屏已断开 · 点这里重连");
+        } else {
+            castBarText.setText("投屏中 · " + CastSession.deviceName()
+                    + " · " + CastSession.stateText());
+        }
+    }
+
+    private void buildCastRemote() {
+        castRemote = new FrameLayout(this);
+        castRemote.setBackgroundColor(0xB3000000);
+        castRemote.setVisibility(View.GONE);
+        castRemote.setClickable(true);
+        castRemote.setOnClickListener(v -> hideCastRemote());
+        root.addView(castRemote, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        LinearLayout card = Ui.col(this);
+        card.setBackground(Ui.round(Ui.darkGlass ? 0xFF1B1B1D : 0xFFFFFFFF,
+                Ui.dp(this, 20)));
+        card.setPadding(Ui.dp(this, 20), Ui.dp(this, 14),
+                Ui.dp(this, 20), Ui.dp(this, 18));
+        card.setClickable(true);
+        FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        clp.gravity = Gravity.CENTER;
+        clp.leftMargin = Ui.dp(this, 22);
+        clp.rightMargin = Ui.dp(this, 22);
+        castRemote.addView(card, clp);
+
+        LinearLayout head = Ui.row(this);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        card.addView(head, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 40)));
+        castRemoteTitle = Ui.bold(this, "遥控", 15f, Ui.C_TEXT);
+        castRemoteTitle.setSingleLine(true);
+        castRemoteTitle.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams tp = Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tp.weight = 1f;
+        head.addView(castRemoteTitle, tp);
+        head.addView(iconHitDark(R.drawable.ic_close, 18, this::hideCastRemote),
+                Ui.lp(Ui.dp(this, 36), Ui.dp(this, 36)));
+
+        castRemoteState = Ui.text(this, "连接中…", 11.5f, Ui.C_SUB);
+        castRemoteState.setGravity(Gravity.CENTER);
+        card.addView(castRemoteState, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // 大播放 / 暂停键
+        FrameLayout playWrap = new FrameLayout(this);
+        playWrap.setBackground(Ui.round(Ui.C_AMBER, Ui.dp(this, 34)));
+        playWrap.setClickable(true);
+        castPlayBtn = new ImageView(this);
+        castPlayBtn.setImageResource(R.drawable.ic_pause);
+        castPlayBtn.setColorFilter(Ui.onAmber());
+        playWrap.addView(castPlayBtn, new FrameLayout.LayoutParams(
+                Ui.dp(this, 30), Ui.dp(this, 30), Gravity.CENTER));
+        playWrap.setOnClickListener(v -> CastSession.toggle());
+        LinearLayout.LayoutParams pw = Ui.lp(Ui.dp(this, 68), Ui.dp(this, 68));
+        pw.gravity = Gravity.CENTER_HORIZONTAL;
+        pw.topMargin = Ui.dp(this, 10);
+        pw.bottomMargin = Ui.dp(this, 6);
+        card.addView(playWrap, pw);
+
+        // 进度
+        castSeek = new SeekBar(this);
+        castSeek.setMax(1000);
+        castSeek.setSplitTrack(false);
+        GradientDrawable track = Ui.round(0x40FFFFFF, Ui.dp(this, 1.5f));
+        GradientDrawable played = Ui.round(Ui.C_AMBER, Ui.dp(this, 1.5f));
+        android.graphics.drawable.ClipDrawable clip =
+                new android.graphics.drawable.ClipDrawable(played, Gravity.LEFT,
+                        android.graphics.drawable.ClipDrawable.HORIZONTAL);
+        android.graphics.drawable.LayerDrawable layers =
+                new android.graphics.drawable.LayerDrawable(
+                        new android.graphics.drawable.Drawable[]{track, clip});
+        layers.setId(0, android.R.id.background);
+        layers.setId(1, android.R.id.progress);
+        for (int i = 0; i < 2; i++) {
+            layers.setLayerHeight(i, Math.max(2, Ui.dp(this, 2)));
+            layers.setLayerGravity(i, Gravity.FILL_HORIZONTAL | Gravity.CENTER_VERTICAL);
+        }
+        castSeek.setProgressDrawable(layers);
+        GradientDrawable thumb = Ui.round(0xFFFFFFFF, Ui.dp(this, 6));
+        thumb.setSize(Ui.dp(this, 12), Ui.dp(this, 12));
+        castSeek.setThumb(thumb);
+        castSeek.setThumbOffset(0);
+        castSeek.setPadding(Ui.dp(this, 6), 0, Ui.dp(this, 6), 0);
+        castSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
+                if (!fromUser || castSeeking) return;
+                long dur = CastSession.durationSec();
+                if (castSeekNow != null && dur > 0) {
+                    castSeekNow.setText(Ui.hhmmss(dur * progress / 1000L));
                 }
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar bar) {
+                castSeeking = true;
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar bar) {
+                castSeeking = false;
+                long dur = CastSession.durationSec();
+                if (dur > 0) CastSession.seekTo(dur * bar.getProgress() / 1000L);
+            }
+        });
+        card.addView(castSeek, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 28)));
+
+        LinearLayout timeRow = Ui.row(this);
+        timeRow.setGravity(Gravity.CENTER_VERTICAL);
+        castSeekNow = Ui.text(this, "00:00", 10.5f, Ui.C_SUB);
+        castSeekTotal = Ui.text(this, "00:00", 10.5f, Ui.C_DIM);
+        castSeekTotal.setGravity(Gravity.END);
+        LinearLayout.LayoutParams tp2 = Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tp2.weight = 1f;
+        timeRow.addView(castSeekNow, tp2);
+        timeRow.addView(castSeekTotal);
+        card.addView(timeRow, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // 音量
+        LinearLayout volRow = Ui.row(this);
+        volRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams vp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                Ui.dp(this, 46));
+        vp.topMargin = Ui.dp(this, 12);
+        card.addView(volRow, vp);
+
+        TextView minus = castPill("−", Ui.C_TEXT, false);
+        minus.setTextSize(16f);
+        minus.setGravity(Gravity.CENTER);
+        minus.setOnClickListener(v -> CastSession.volumeDown());
+        volRow.addView(minus, Ui.lp(Ui.dp(this, 46), Ui.dp(this, 36)));
+
+        castVolText = Ui.text(this, "音量 —", 12f, Ui.C_TEXT);
+        castVolText.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams vtp = Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
+        vtp.weight = 1f;
+        volRow.addView(castVolText, vtp);
+
+        TextView plus = castPill("+", Ui.C_TEXT, false);
+        plus.setTextSize(15f);
+        plus.setGravity(Gravity.CENTER);
+        plus.setOnClickListener(v -> CastSession.volumeUp());
+        volRow.addView(plus, Ui.lp(Ui.dp(this, 46), Ui.dp(this, 36)));
+
+        // 底部：重连 / 停止投屏
+        LinearLayout bottom = Ui.row(this);
+        bottom.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams bp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        bp.topMargin = Ui.dp(this, 14);
+        TextView reconnect = castPill("重连", Ui.C_AMBER, false);
+        reconnect.setOnClickListener(v -> {
+            Dlna.Device d = CastSession.device();
+            if (d == null) {
+                showCastSheet();
                 return;
             }
-            castDevices.addAll(list);
-            if (choiceLayer == null || choiceLayer.getVisibility() != View.VISIBLE) return;
-            String[] names = new String[castDevices.size()];
-            for (int i = 0; i < castDevices.size(); i++) names[i] = castDevices.get(i).name;
-            final java.util.List<Dlna.Device> devices = new java.util.ArrayList<>(castDevices);
-            showChoiceSheet("投屏到", names, -1, index -> {
-                String url = currentUrl;
-                if (url == null || url.isEmpty()) {
-                    flashTip("还没有可投的播放地址", 1400);
-                    return;
-                }
-                Dlna.play(devices.get(index), url, dramaTitle);
-                flashTip("已投到 " + devices.get(index).name, 1600);
-            });
-        }));
+            castLost = false;
+            CastSession.setListener(castListener);
+            CastSession.start(d, currentUrl == null ? "" : currentUrl, dramaTitle);
+            flashTip("正在重连…", 1500);
+        });
+        bottom.addView(reconnect);
+        TextView stopCast = castPill("停止投屏", 0xFFFF6B6B, true);
+        LinearLayout.LayoutParams sp2 = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
+                Ui.dp(this, 34));
+        sp2.leftMargin = Ui.dp(this, 10);
+        stopCast.setOnClickListener(v -> {
+            CastSession.stop();
+            castLost = false;
+            updateCastBar();
+            hideCastRemote();
+            flashTip("已停止投屏", 1400);
+        });
+        bottom.addView(stopCast, sp2);
+        card.addView(bottom, bp);
+    }
+
+    private void showCastRemote() {
+        if (castRemote == null) return;
+        castRemoteOpen = true;
+        castRemote.setVisibility(View.VISIBLE);
+        castRemote.bringToFront();
+        if (castRemoteTitle != null) {
+            castRemoteTitle.setText("遥控 · " + CastSession.deviceName());
+        }
+        updateCastRemote(CastSession.positionSec(), CastSession.durationSec(),
+                CastSession.volume());
+    }
+
+    private void hideCastRemote() {
+        castRemoteOpen = false;
+        if (castRemote != null) castRemote.setVisibility(View.GONE);
+    }
+
+    private void updateCastRemote(long posSec, long durSec, int volume) {
+        if (castRemoteState != null) {
+            castRemoteState.setText(castLost ? "连接已断开"
+                    : (CastSession.stateText() + " · " + CastSession.deviceName()));
+        }
+        if (castPlayBtn != null) {
+            castPlayBtn.setImageResource(CastSession.playing()
+                    ? R.drawable.ic_pause : R.drawable.ic_play);
+        }
+        if (castSeek != null && !castSeeking && durSec > 0) {
+            int prog = (int) Math.min(1000, posSec * 1000 / durSec);
+            castSeek.setProgress(prog);
+        }
+        if (castSeekNow != null) castSeekNow.setText(Ui.hhmmss(posSec));
+        if (castSeekTotal != null && durSec > 0) castSeekTotal.setText(Ui.hhmmss(durSec));
+        if (castVolText != null) {
+            castVolText.setText(volume < 0 ? "这台设备不支持音量" : "音量 " + volume + "%");
+        }
     }
 
     private void showAspectSheet() {

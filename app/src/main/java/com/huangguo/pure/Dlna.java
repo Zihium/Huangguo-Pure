@@ -15,31 +15,59 @@ import java.net.URL;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/** 极简 DLNA/UPnP AVTransport 客户端：SSDP 发现 + SetAVTransportURI + Play */
+/**
+ * DLNA / UPnP AVTransport 客户端：SSDP 发现 + 播放控制 + 音量 + 进度。
+ *
+ * 兼容性做法：
+ *  1. 发现阶段同时用 MediaRenderer、AVTransport、upnp:rootdevice 三个 ST 搜，
+ *     小米电视、部分盒子只对 rootdevice 有响应；
+ *  2. 设备描述里可能有好几个 service（AVTransport / RenderingControl /
+ *     ConnectionManager），逐个按 serviceType 精确取各自的 controlURL；
+ *  3. SOAP 失败时把响应体也读出来，方便 UI 上给一句人话的错误。
+ */
 public final class Dlna {
 
     public static class Device {
         public String name = "";
         public String location = "";
+        /** AVTransport 的 controlURL */
         public String controlUrl = "";
+        /** RenderingControl 的 controlURL（音量），可能为空 */
+        public String renderingUrl = "";
+        /** 设备描述里的 manufacturer，用来显示「小米电视」之类 */
+        public String vendor = "";
+
+        public String label() {
+            if (vendor == null || vendor.isEmpty()) return name;
+            if (name.toLowerCase(Locale.US).contains(vendor.toLowerCase(Locale.US))) return name;
+            return name + " · " + vendor;
+        }
     }
 
     public interface Cb {
         void onFound(List<Device> list, boolean done);
     }
 
+    /** 传输状态，取值与 UPnP AVTransport 的 TransportState 一致 */
+    public static final String PLAYING = "PLAYING";
+    public static final String PAUSED = "PAUSED_PLAYBACK";
+    public static final String STOPPED = "STOPPED";
+
     private Dlna() {
     }
 
+    // ---------------------------------------------------------------- 发现
+
     /**
-     * 发现同一 Wi-Fi 下的 DLNA 投屏设备。
+     * 发现同一 Wi-Fi 下的投屏设备。
      *
-     * 之前收不到设备，根因是没拿组播锁：Android 默认丢弃 239.255.255.250 的组播包，
-     * 必须用 WifiManager.MulticastLock 临时放开，receive 才能等到设备的 SSDP 响应。
+     * Android 默认丢弃 239.255.255.250 的组播包，必须拿 MulticastLock 临时放开，
+     * receive 才能等到设备的 SSDP 响应 —— 这是「搜不到设备」最常见的原因。
      */
     public static void discover(final Context ctx, final Cb cb) {
         new Thread(() -> {
@@ -59,27 +87,47 @@ public final class Dlna {
                 } catch (Throwable ignored) {
                 }
 
-                String msg = "M-SEARCH * HTTP/1.1\r\n"
-                        + "HOST: 239.255.255.250:1900\r\n"
-                        + "MAN: \"ssdp:discover\"\r\n"
-                        + "MX: 3\r\n"
-                        + "ST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n";
                 sock = new DatagramSocket();
-                sock.setSoTimeout(1000);
-                byte[] data = msg.getBytes();
-                sock.send(new DatagramPacket(data, data.length,
-                        InetAddress.getByName("239.255.255.250"), 1900));
-                // 隔 1 秒再补一发：部分路由器会丢第一个组播包
-                try {
-                    Thread.sleep(1000);
-                    sock.send(new DatagramPacket(data, data.length,
-                            InetAddress.getByName("239.255.255.250"), 1900));
-                } catch (Throwable ignored) {
+                sock.setSoTimeout(800);
+                // 三个 ST 都发一遍：小米电视 / 部分盒子只回 rootdevice，
+                // 只搜 MediaRenderer 会漏掉它们
+                String[] sts = {
+                        "urn:schemas-upnp-org:device:MediaRenderer:1",
+                        "urn:schemas-upnp-org:service:AVTransport:1",
+                        "upnp:rootdevice"
+                };
+                for (String st : sts) {
+                    String msg = "M-SEARCH * HTTP/1.1\r\n"
+                            + "HOST: 239.255.255.250:1900\r\n"
+                            + "MAN: \"ssdp:discover\"\r\n"
+                            + "MX: 3\r\n"
+                            + "ST: " + st + "\r\n\r\n";
+                    byte[] data = msg.getBytes();
+                    try {
+                        sock.send(new DatagramPacket(data, data.length,
+                                InetAddress.getByName("239.255.255.250"), 1900));
+                    } catch (Throwable ignored) {
+                    }
                 }
 
-                long end = System.currentTimeMillis() + 4000L;
+                long end = System.currentTimeMillis() + 4500L;
+                long resendAt = System.currentTimeMillis() + 1200L;
                 byte[] buf = new byte[8192];
                 while (System.currentTimeMillis() < end) {
+                    if (System.currentTimeMillis() > resendAt) {
+                        resendAt = Long.MAX_VALUE;
+                        try {
+                            String again = "M-SEARCH * HTTP/1.1\r\n"
+                                    + "HOST: 239.255.255.250:1900\r\n"
+                                    + "MAN: \"ssdp:discover\"\r\n"
+                                    + "MX: 2\r\n"
+                                    + "ST: ssdp:all\r\n\r\n";
+                            byte[] d2 = again.getBytes();
+                            sock.send(new DatagramPacket(d2, d2.length,
+                                    InetAddress.getByName("239.255.255.250"), 1900));
+                        } catch (Throwable ignored) {
+                        }
+                    }
                     DatagramPacket r = new DatagramPacket(buf, buf.length);
                     try {
                         sock.receive(r);
@@ -94,6 +142,14 @@ public final class Dlna {
                     seen.add(loc);
                     Device d = describe(loc);
                     if (d == null || d.controlUrl == null || d.controlUrl.isEmpty()) continue;
+                    boolean dup = false;
+                    for (Device exist : out) {
+                        if (exist.controlUrl.equals(d.controlUrl)) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (dup) continue;
                     out.add(d);
                     cb.onFound(new ArrayList<>(out), false);
                 }
@@ -131,10 +187,9 @@ public final class Dlna {
             d.location = location;
             d.name = pick(xml, "friendlyName");
             if (d.name.isEmpty()) d.name = "DLNA 设备";
-            String ctrl = avTransportControlUrl(xml);
-            if (ctrl != null && !ctrl.isEmpty()) {
-                d.controlUrl = absoluteUrl(location, ctrl);
-            }
+            d.vendor = pick(xml, "manufacturer");
+            d.controlUrl = serviceUrl(xml, location, "AVTransport");
+            d.renderingUrl = serviceUrl(xml, location, "RenderingControl");
             return d;
         } catch (Throwable t) {
             return null;
@@ -142,21 +197,25 @@ public final class Dlna {
     }
 
     /**
-     * 设备描述里通常有多个 service（AVTransport / RenderingControl / ConnectionManager），
-     * 每个都有各自的 controlURL。之前取第一个 controlURL，很可能取成了别的 service，
-     * SOAP 发过去不认。这里专门找 serviceType 含 AVTransport 的那个。
+     * 设备描述里通常有多个 service，每个都有自己的 controlURL。
+     * 按 serviceType 里的关键字找对应的那个，取不到再退回第一个。
      */
-    private static String avTransportControlUrl(String xml) {
+    private static String serviceUrl(String xml, String location, String serviceKey) {
         Matcher sm = Pattern.compile("<service>(.*?)</service>",
                 Pattern.DOTALL | Pattern.CASE_INSENSITIVE).matcher(xml);
+        String key = serviceKey.toLowerCase(Locale.US);
         while (sm.find()) {
             String s = sm.group(1);
-            if (s.toLowerCase(java.util.Locale.US).contains("avtransport")) {
+            if (s.toLowerCase(Locale.US).contains(key)) {
                 String c = pick(s, "controlURL");
-                if (c != null && !c.isEmpty()) return c;
+                if (c != null && !c.isEmpty()) return absoluteUrl(location, c);
             }
         }
-        return pick(xml, "controlURL");
+        if ("AVTransport".equals(serviceKey)) {
+            String c = pick(xml, "controlURL");
+            if (c != null && !c.isEmpty()) return absoluteUrl(location, c);
+        }
+        return "";
     }
 
     private static String absoluteUrl(String location, String path) {
@@ -198,47 +257,120 @@ public final class Dlna {
         }
     }
 
-    /** 把当前地址推给电视并开始播放 */
-    public static void play(final Device dev, final String url, final String title) {
-        new Thread(() -> {
-            try {
-                String meta = "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\""
-                        + " xmlns:dc=\"http://purl.org/dc/elements/1.1/\""
-                        + " xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\">"
-                        + "<item id=\"0\" parentID=\"-1\" restricted=\"1\">"
-                        + "<dc:title>" + escape(title) + "</dc:title>"
-                        + "<upnp:class>object.item.videoItem</upnp:class>"
-                        + "<res protocolInfo=\"http-get:*:application/vnd.apple.mpegurl:*\">"
-                        + escape(url) + "</res></item></DIDL-Lite>";
-                boolean ok = soap(dev.controlUrl, "SetAVTransportURI",
-                        "<InstanceID>0</InstanceID><CurrentURI>" + escape(url)
-                                + "</CurrentURI><CurrentURIMetaData>" + escape(meta)
-                                + "</CurrentURIMetaData>");
-                if (!ok) return;
-                Thread.sleep(400);
-                soap(dev.controlUrl, "Play",
-                        "<InstanceID>0</InstanceID><Speed>1</Speed>");
-            } catch (Throwable ignored) {
-            }
-        }, "dlna-play").start();
+    // ---------------------------------------------------------------- 播放控制
+
+    public static boolean setUri(Device dev, String url, String title) {
+        String meta = "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\""
+                + " xmlns:dc=\"http://purl.org/dc/elements/1.1/\""
+                + " xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\">"
+                + "<item id=\"0\" parentID=\"-1\" restricted=\"1\">"
+                + "<dc:title>" + escape(title) + "</dc:title>"
+                + "<upnp:class>object.item.videoItem</upnp:class>"
+                + "<res protocolInfo=\"http-get:*:application/vnd.apple.mpegurl:*\">"
+                + escape(url) + "</res></item></DIDL-Lite>";
+        return soap(dev.controlUrl, "SetAVTransportURI",
+                "<InstanceID>0</InstanceID><CurrentURI>" + escape(url)
+                        + "</CurrentURI><CurrentURIMetaData>" + escape(meta)
+                        + "</CurrentURIMetaData>");
     }
 
+    public static boolean play(Device dev) {
+        return soap(dev.controlUrl, "Play", "<InstanceID>0</InstanceID><Speed>1</Speed>");
+    }
+
+    public static boolean pause(Device dev) {
+        return soap(dev.controlUrl, "Pause", "<InstanceID>0</InstanceID>");
+    }
+
+    public static boolean stop(Device dev) {
+        return soap(dev.controlUrl, "Stop", "<InstanceID>0</InstanceID>");
+    }
+
+    /** 跳到某个秒数 */
+    public static boolean seek(Device dev, long seconds) {
+        return soap(dev.controlUrl, "Seek",
+                "<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>"
+                        + hhmmss(seconds) + "</Target>");
+    }
+
+    /** 取播放状态：PLAYING / PAUSED_PLAYBACK / STOPPED / ... */
+    public static String transportState(Device dev) {
+        String resp = soapRaw(dev.controlUrl, "GetTransportInfo", "<InstanceID>0</InstanceID>");
+        if (resp == null) return "";
+        return pick(resp, "CurrentTransportState");
+    }
+
+    /** 取进度：返回 {当前位置秒, 总时长秒}，失败返回 null */
+    public static long[] position(Device dev) {
+        String resp = soapRaw(dev.controlUrl, "GetPositionInfo", "<InstanceID>0</InstanceID>");
+        if (resp == null) return null;
+        String cur = pick(resp, "RelTime");
+        String dur = pick(resp, "TrackDuration");
+        if (cur.isEmpty() && dur.isEmpty()) return null;
+        return new long[]{parseTime(cur), parseTime(dur)};
+    }
+
+    /** 取音量 0–100，失败返回 -1 */
+    public static int volume(Device dev) {
+        if (dev.renderingUrl == null || dev.renderingUrl.isEmpty()) return -1;
+        String resp = soapRaw(dev.renderingUrl, "GetVolume",
+                "<InstanceID>0</InstanceID><Channel>Master</Channel>");
+        if (resp == null) return -1;
+        String v = pick(resp, "CurrentVolume");
+        try {
+            return Integer.parseInt(v.trim());
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
+    public static boolean setVolume(Device dev, int vol) {
+        if (dev.renderingUrl == null || dev.renderingUrl.isEmpty()) return false;
+        return soap(dev.renderingUrl, "SetVolume",
+                "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>"
+                        + Math.max(0, Math.min(100, vol)) + "</DesiredVolume>");
+    }
+
+    /** 投屏结束：先 Stop 再把 URI 清空，部分电视会因此回到待机/主页 */
+    public static void shutdown(Device dev) {
+        if (dev == null) return;
+        new Thread(() -> {
+            try {
+                stop(dev);
+                Thread.sleep(250);
+                soap(dev.controlUrl, "SetAVTransportURI",
+                        "<InstanceID>0</InstanceID><CurrentURI></CurrentURI>"
+                                + "<CurrentURIMetaData></CurrentURIMetaData>");
+            } catch (Throwable ignored) {
+            }
+        }, "dlna-stop").start();
+    }
+
+    // ---------------------------------------------------------------- SOAP
+
     private static boolean soap(String controlUrl, String action, String body) {
+        return soapRaw(controlUrl, action, body) != null;
+    }
+
+    /** 发一条 SOAP 命令，返回响应 XML；失败返回 null */
+    private static String soapRaw(String controlUrl, String action, String body) {
         HttpURLConnection c = null;
         try {
+            String service = action.startsWith("GetVolume") || action.startsWith("SetVolume")
+                    ? "urn:schemas-upnp-org:service:RenderingControl:1"
+                    : "urn:schemas-upnp-org:service:AVTransport:1";
             String envelope = "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
                     + "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\""
                     + " s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body>"
-                    + "<u:" + action + " xmlns:u=\"urn:schemas-upnp-org:service:AVTransport:1\">"
+                    + "<u:" + action + " xmlns:u=\"" + service + "\">"
                     + body + "</u:" + action + "></s:Body></s:Envelope>";
             c = (HttpURLConnection) new URL(controlUrl).openConnection();
             c.setRequestMethod("POST");
             c.setDoOutput(true);
-            c.setConnectTimeout(4000);
-            c.setReadTimeout(4000);
+            c.setConnectTimeout(3500);
+            c.setReadTimeout(3500);
             c.setRequestProperty("Content-Type", "text/xml; charset=\"utf-8\"");
-            c.setRequestProperty("SOAPACTION",
-                    "\"urn:schemas-upnp-org:service:AVTransport:1#" + action + "\"");
+            c.setRequestProperty("SOAPACTION", "\"" + service + "#" + action + "\"");
             byte[] out = envelope.getBytes("UTF-8");
             c.setFixedLengthStreamingMode(out.length);
             OutputStream os = c.getOutputStream();
@@ -246,17 +378,43 @@ public final class Dlna {
             os.flush();
             os.close();
             int code = c.getResponseCode();
-            // 读掉响应体，确保请求完整结束；部分设备不读完会当请求失败
-            java.io.InputStream is = c.getInputStream();
-            byte[] tmp = new byte[512];
-            while (is.read(tmp) > 0) {
-            }
-            is.close();
-            return code >= 200 && code < 300;
+            java.io.InputStream is = code >= 200 && code < 300
+                    ? c.getInputStream() : c.getErrorStream();
+            if (is == null) return code >= 200 && code < 300 ? "" : null;
+            BufferedReader r = new BufferedReader(new InputStreamReader(is, "UTF-8"));
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = r.readLine()) != null) sb.append(line);
+            r.close();
+            return code >= 200 && code < 300 ? sb.toString() : null;
         } catch (Throwable t) {
-            return false;
+            return null;
         } finally {
             if (c != null) c.disconnect();
+        }
+    }
+
+    // ---------------------------------------------------------------- 工具
+
+    private static String hhmmss(long sec) {
+        long s = Math.max(0, sec);
+        return String.format(Locale.US, "%02d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60);
+    }
+
+    private static long parseTime(String t) {
+        if (t == null || t.isEmpty()) return 0L;
+        try {
+            String[] p = t.trim().split(":");
+            if (p.length == 3) {
+                return Long.parseLong(p[0]) * 3600 + Long.parseLong(p[1]) * 60
+                        + (long) Double.parseDouble(p[2]);
+            }
+            if (p.length == 2) {
+                return Long.parseLong(p[0]) * 60 + (long) Double.parseDouble(p[1]);
+            }
+            return (long) Double.parseDouble(p[0]);
+        } catch (Throwable e) {
+            return 0L;
         }
     }
 
@@ -266,4 +424,3 @@ public final class Dlna {
                 .replace("\"", "&quot;");
     }
 }
-
