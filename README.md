@@ -170,9 +170,9 @@ Huangguo Pure 是一个第三方黄果短剧客户端。界面全部用代码写
 |:---:|:---:|:---:|
 | ![深色缓存](docs/screenshots/dark-cache.jpg) | ![深色多选](docs/screenshots/dark-batch.jpg) | ![深色设置](docs/screenshots/dark-settings.jpg) |
 
-| 关于 | 播放器 · 竖屏 | 播放器 · 横屏 |
-|:---:|:---:|:---:|
-| ![深色关于](docs/screenshots/dark-about.jpg) | ![深色竖屏](docs/screenshots/dark-player.jpg) | ![深色横屏](docs/screenshots/dark-player-landscape.jpg) |
+| 关于 |
+|:---:|
+| ![深色关于](docs/screenshots/dark-about.jpg) |
 
 ## 账户与云同步
 
