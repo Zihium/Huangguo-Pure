@@ -242,7 +242,8 @@ Huangguo Pure 是一个第三方黄果短剧客户端。界面全部用代码写
 
 | 项 | v1.2.1 | v1.3.0 | v1.3.1 |
 |---|---|---|---|
-| APK | 2,041,366 字节 | 2,048,338 字节 | 见 release |
+| APK | 2,041,366 字节 | 2,048,338 字节 | 2,064,790 字节 |
+| 解压总量 | 3,640,097 字节 | 3,663,536 字节 | 未测 |
 
 体积控制主要靠这几项：`-assumenosideeffects` 删掉全部 `Log.*` 调用和 `System.out` / `printStackTrace`；排除 OkHttp 的 `publicsuffixes.gz`（那份表只服务 Cookie 域名匹配，本项目不用 Cookie）；排除 Kotlin `*.kotlin_builtins`（只有 `kotlin-reflect` 会读，本项目没有反射）；`resConfigs` 只留 `zh`。
 
