@@ -50,13 +50,16 @@ public final class Mirror {
                     .followRedirects(true)
                     .build();
 
-    private static final Pattern URL_FIELD = Pattern.compile("url://s*'([^']+)'");
+    // url: 'https://xxx' —— 注意是 \s 不是 /s，之前写错成 //s*，
+    // 导致一条都匹配不到、镜像同步从来没生效过，线路只能靠硬编码那张表
+    private static final Pattern URL_FIELD = Pattern.compile("url:\\s*'([^']+)'");
     private static final Pattern HOST_ONLY = Pattern.compile("^(https?://[A-Za-z0-9._-]+)");
 
     /** 这些域名是发布页 / 社交渠道，不是内容站，不能进选线表 */
     private static final Set<String> EXCLUDE = new HashSet<>(Arrays.asList(
             "huangguotv.github.io", "raw.githubusercontent.com", "github.com",
             "huangguo88.pages.dev", "huang-guo.pages.dev",
+            "huangguoai.pages.dev", "gitlab.com",
             "t.me", "x.com", "twitter.com", "www.tiktok.com", "tiktok.com",
             "www.youtube.com", "youtube.com", "telegram.org"
     ));

@@ -40,21 +40,12 @@ public final class Api {
 
     /** 内置线路（发布页抓不到时的兜底；顺序即优先级，按实测延迟排） */
     private static final String[] BUILTIN = {
-            "https://3cf1.gieijzmcp.cc",
-            "https://sz83.cqcbvbrwd.cc",
-            "https://bgskg.kplsifomz.cc",
-            "https://zv8c.zekpkeusp.cc",
-            "https://3de302.gdzulcmu.cc",
-            "https://68c7e.aqkmowihz.cc",
-            "https://0705.fvlelaqt.cc",
-            "https://1bb4a2.ipycpknh.cc",
-            "https://57c68.zxszoix.cc",
-            "https://57c68.zuxszoix.cc",
-            "https://fy5x33.ipycpknh.cc",
-            "https://hgai29.com",
-            "https://huangguoai.me",
-            "https://huangguoai.com",
-            "https://huangguoai.ai"
+            "https://smd3sa.uvtpxsjs.cc",
+            "https://d2prlw64zv3q3a.cloudfront.net",
+            "https://d2f1636icqru0f.cloudfront.net",
+            "https://cm1hw.uvtpxsjs.cc",
+            "https://xocyxi.qdzsjtzsb.cc",
+            "https://huangguoai.com"
     };
 
     /** 运行期线路表 = 发布页同步到的新地址 + 内置兜底 */
@@ -100,9 +91,18 @@ public final class Api {
         prefs.edit().remove("host").apply();
         host = null;
         applyMirrors(prefs.getString("mirrors", ""));
-        // 用上次测速的结果先顶上最快的那条，等 syncMirrors 拿到新结果再换
+        // 用上次测速的结果先顶上最快的那条，等 syncMirrors 拿到新结果再换。
+        // 只认内置表里的地址：缓存里可能是上一轮轮换掉的死域名
         java.util.List<Mirror.Line> cached = lines();
-        if (!cached.isEmpty() && cached.get(0).ms >= 0) host = cached.get(0).url;
+        if (!cached.isEmpty() && cached.get(0).ms >= 0) {
+            String u = cached.get(0).url;
+            for (String b : BUILTIN) {
+                if (b.equals(u)) {
+                    host = u;
+                    break;
+                }
+            }
+        }
     }
 
     /**
@@ -195,15 +195,20 @@ public final class Api {
     }
 
     /** 把发布页同步到的地址塞进线路表最前面，再补内置兜底 */
+    /**
+     * 线路表：内置线路排前面，上次抓到的镜像放后面兜底。
+     * 以前是镜像优先，一旦发布站的域名轮换、缓存里的老域名全死了，
+     * 启动就会先挨个超时，要等半分钟才出内容。
+     */
     private static void applyMirrors(String csv) {
         HOSTS.clear();
+        for (String s : BUILTIN) HOSTS.add(s);
         if (csv != null && !csv.isEmpty()) {
             for (String s : csv.split(",")) {
                 String v = s.trim();
                 if (v.startsWith("http") && !HOSTS.contains(v)) HOSTS.add(v);
             }
         }
-        for (String s : BUILTIN) if (!HOSTS.contains(s)) HOSTS.add(s);
     }
 
     /**
