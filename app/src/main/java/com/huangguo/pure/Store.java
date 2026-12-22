@@ -765,6 +765,25 @@ public final class Store extends SQLiteOpenHelper {
         if (epCount > 0) markWatchedEp(id, ep, epCount);
     }
 
+    /**
+     * 详情页「看过」：进过详情就落一条观看历史，但不覆盖已有的播放进度。
+     * 已有记录只刷新标题 / 封面 / 总集数并把时间顶到最前；没有记录则按第 1 集 0 秒插入。
+     */
+    public void touchHistory(long id, String title, String cover, int epCount) {
+        if (id <= 0) return;
+        History last = historyOf(id);
+        if (last == null) {
+            recordHistory(id, title == null ? "" : title, cover == null ? "" : cover,
+                    1, 0L, 0L, epCount);
+            return;
+        }
+        if (title == null || title.isEmpty()) title = last.title;
+        if (cover == null || cover.isEmpty()) cover = last.cover;
+        if (epCount <= 0) epCount = last.epCount;
+        recordHistory(id, title, cover, Math.max(1, last.ep), last.positionMs,
+                last.durationMs, epCount);
+    }
+
     /** 记录「看过第几集」：收藏列表的「有更新」角标 = ep_count > seen_ep */
     public void markWatchedEp(long videoId, int ep, int epCount) {
         if (videoId <= 0) return;

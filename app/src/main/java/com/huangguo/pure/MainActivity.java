@@ -378,6 +378,10 @@ public class MainActivity extends AppCompatActivity {
         pageHost.removeAllViews();
         pageHost.addView(wrappers[idx], new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        // 我的页每次切回来都重读本地库：从详情/播放页回来，历史与缓存可能已经变了
+        if (pages[idx] instanceof MinePage) {
+            ((MinePage) pages[idx]).refresh();
+        }
         // 换页后立刻重采一次玻璃背景，否则 Dock 里还留着上一页的折影像；
         // 再续 1.5s 逐帧采样，等封面 / 列表在这段时间里陆续到位
         if (dockBackdrop != null) {

@@ -39,7 +39,8 @@ public class DetailActivity extends AppCompatActivity {
     private static final String EXTRA_EP = "ep";
 
     public static void open(Context c, long id) {
-        open(c, id, 1);
+        // 0 = 没指定集数：详情页按历史记录定位到上次看到的那一集并续播
+        open(c, id, 0);
     }
 
     /** 从播放器跳过来时带上当前集，评论区直接定位到那一集 */
@@ -365,6 +366,9 @@ public class DetailActivity extends AppCompatActivity {
 
     private void render(LinearLayout content) {
         Models.Video v = detail.info;
+        // 进过详情页就算看过：立刻落本地观看历史（不覆盖已有集数与进度）
+        Store.get(this).touchHistory(v.id, v.title, v.cover,
+                v.epCount > 0 ? v.epCount : detail.episodes.size());
 
         FrameLayout hero = new FrameLayout(this);
         hero.setClipToOutline(true);

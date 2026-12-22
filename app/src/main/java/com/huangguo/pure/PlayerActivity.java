@@ -1575,9 +1575,17 @@ public class PlayerActivity extends Activity {
         if (player == null || videoId <= 0) return;
         long pos = player.getCurrentPosition();
         long dur = player.getDuration();
-        if (dur <= 0) return;
-        if (pos < 3000) return;
-        Store.get(this).recordHistory(videoId, dramaTitle, cover, ep, pos, dur, epCount);
+        if (pos < 0) pos = 0;
+        if (dur <= 0 && pos <= 0) return;
+        Store st = Store.get(this);
+        // 刚点开 / 秒退（不到 3 秒）也要留下「看过第 N 集」：
+        // 同一集已有更靠后的进度时保留旧进度，避免退出瞬间把看到的位置抹成 0
+        if (pos < 3000) {
+            Store.History last = st.historyOf(videoId);
+            if (last != null && last.ep == ep && last.positionMs > pos) return;
+        }
+        st.recordHistory(videoId, dramaTitle, cover, ep, pos,
+                dur > 0 ? dur : 0L, epCount);
         // 观看历史只用本地库（带播放位置），不再往云端推
     }
 
