@@ -143,10 +143,16 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    /** 上次线路测速时间（elapsedRealtime）：回前台超过半小时再测一次 */
+    private static long lastPickAt = 0L;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         Api.init(this);
+        // 每次冷启动都后台测一遍：谁最快切谁，上次的结果先生效不挡首屏
+        lastPickAt = SystemClock.elapsedRealtime();
+        Api.pickBest(null);
         Api.syncMirrors(null);
         Theme.init(this);
         Ui.applyPalette(Theme.isDark(this));
@@ -579,6 +585,12 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
         kickPulse(900L);
+        // 网络换了（Wi-Fi ↔ 流量）线路名次会变：半小时回一次前台就重测一遍
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastPickAt > 30L * 60_000L) {
+            lastPickAt = now;
+            Api.pickBest(null);
+        }
         int idx = current;
         if (idx >= 0 && idx < pages.length && pages[idx] instanceof MinePage) {
             ((MinePage) pages[idx]).refresh();

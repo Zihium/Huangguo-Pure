@@ -157,20 +157,26 @@ public final class Mirror {
         return out;
     }
 
-    /** 单条线路往返耗时（ms），失败返回 -1；请求根路径拿首字节时间 */
+    /**
+     * 单条线路往返耗时（ms），失败返回 -1。
+     * 测的是真实接口 /api/videos?page=1 而不是根路径：根路径返回错误页也能 200，
+     * 「最快」的线路可能根本用不了，测了白测。
+     */
     public static int ping(String base) {
         if (base == null || base.isEmpty()) return -1;
-        String url = base.endsWith("/") ? base : base + "/";
+        String url = (base.endsWith("/") ? base : base + "/") + "api/videos?page=1";
         long t0 = System.currentTimeMillis();
         okhttp3.Response resp = null;
         try {
             Request req = new Request.Builder()
                     .url(url)
                     .header("User-Agent", Api.UA)
-                    .header("Accept", "text/html,*/*")
+                    .header("Accept", "application/json")
                     .build();
             resp = PROBE.newCall(req).execute();
-            if (!resp.isSuccessful()) return -1;
+            if (!resp.isSuccessful() || resp.body() == null) return -1;
+            String body = resp.body().string();
+            if (body == null || !body.contains("\"data\"")) return -1;
             return (int) Math.max(1L, System.currentTimeMillis() - t0);
         } catch (Exception e) {
             return -1;
@@ -186,7 +192,8 @@ public final class Mirror {
                     .header("User-Agent", Api.UA)
                     .header("Accept", "*/*")
                     .build();
-            Response resp = Api.CLIENT.newCall(req).execute();
+            // 发布页抓取也用短超时：卡住时别占着接口线程等 16 秒
+            Response resp = PROBE.newCall(req).execute();
             try {
                 if (!resp.isSuccessful() || resp.body() == null) return null;
                 return resp.body().string();

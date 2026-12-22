@@ -10,7 +10,10 @@ import java.util.List;
 public final class Models {
 
     public static final String HOST = "https://huangguoai.com";
-    public static final String IMG = "https://pic.qnlycc.cn";
+
+    /** 图床基址：站点会轮换图片 CDN（pic.qnlycc.cn 已连不上），默认用当前可用的那个；
+     * 接口里一出现绝对地址就跟着学，下次换域名不用再改代码 */
+    public static volatile String IMG = "https://pic.hfdqcn.cn";
 
     private Models() {
     }
@@ -225,6 +228,9 @@ public final class Models {
         public String category = "";
         public String updatedAt = "";
         public String targetType = "video";
+        /** 上次看到的位置（毫秒）与总时长；服务端会给就带上，不给就本地兜底 */
+        public long positionMs;
+        public long durationMs;
     }
 
     public static class HistoryPage {
@@ -251,6 +257,9 @@ public final class Models {
                 h.category = o.optString("category_name", "");
                 h.updatedAt = o.optString("updated_at", "");
                 h.targetType = o.optString("target_type", "video");
+                // 服务端可能返回 position / last_position / progress（秒）或 _ms（毫秒）
+                h.positionMs = pickMs(o, "last_position", "position", "progress", "last_pos");
+                h.durationMs = pickMs(o, "duration", "total_duration", "video_duration");
                 if (h.videoId > 0) hp.items.add(h);
             }
         }
@@ -261,6 +270,17 @@ public final class Models {
             hp.total = pg.optInt("total", hp.items.size());
         }
         return hp;
+    }
+
+    /** 秒或毫秒字段统一成毫秒：值小于 100000 当秒处理（100000 秒 ≈ 27 小时） */
+    private static long pickMs(JSONObject o, String... names) {
+        for (String n : names) {
+            if (!o.has(n)) continue;
+            double v = o.optDouble(n, 0);
+            if (v <= 0) continue;
+            return v < 100000d ? Math.round(v * 1000d) : Math.round(v);
+        }
+        return 0L;
     }
 
     /**
@@ -348,10 +368,30 @@ public final class Models {
     /** 相对路径补全为绝对地址 */
     public static String abs(String url) {
         if (url == null) return "";
-        if (url.startsWith("http://") || url.startsWith("https://")) return url;
-        if (url.startsWith("//")) return "https:" + url;
+        if (url.startsWith("http://") || url.startsWith("https://")) {
+            learnImgHost(url);
+            return url;
+        }
+        if (url.startsWith("//")) {
+            String u = "https:" + url;
+            learnImgHost(u);
+            return u;
+        }
         if (url.startsWith("/")) return IMG + url;
         return url;
+    }
+
+    /** 从图片绝对地址里记住图床域名（只认 pic.*，避免把接口/页面的域名也学进去） */
+    private static void learnImgHost(String url) {
+        try {
+            int i = url.indexOf("://") + 3;
+            int j = url.indexOf('/', i);
+            String host = j > 0 ? url.substring(i, j) : url.substring(i);
+            if (host.startsWith("pic.") && host.length() > 4) {
+                IMG = "https://" + host;
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     private static String joinTags(JSONArray arr) {

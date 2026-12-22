@@ -90,19 +90,49 @@ public final class Api {
         // 上次锁定在某条慢线（或已失效的线）不该拖到下一次启动
         prefs.edit().remove("host").apply();
         host = null;
-        applyMirrors(prefs.getString("mirrors", ""));
-        // 用上次测速的结果先顶上最快的那条，等 syncMirrors 拿到新结果再换。
-        // 只认内置表里的地址：缓存里可能是上一轮轮换掉的死域名
-        java.util.List<Mirror.Line> cached = lines();
-        if (!cached.isEmpty() && cached.get(0).ms >= 0) {
-            String u = cached.get(0).url;
-            for (String b : BUILTIN) {
-                if (b.equals(u)) {
-                    host = u;
-                    break;
-                }
-            }
+        rebuildFromSaved();
+    }
+
+    /**
+     * 用上次测速的结果重建线路表（ms≥0 的按延迟升序在前，其余垫后，内置表兜底）。
+     * 启动就用最快的排第一，不必每次都先遍历一遍才发现谁快。
+     */
+    private static void rebuildFromSaved() {
+        java.util.List<Mirror.Line> saved = lines();
+        synchronized (HOSTS) {
+            HOSTS.clear();
+            for (Mirror.Line l : saved) if (l.ms >= 0) HOSTS.add(l.url);
+            for (Mirror.Line l : saved) if (l.ms < 0) HOSTS.add(l.url);
+            for (String b : BUILTIN) if (!HOSTS.contains(b)) HOSTS.add(b);
         }
+        if (!saved.isEmpty() && saved.get(0).ms >= 0) host = saved.get(0).url;
+    }
+
+    /**
+     * 启动后台测速一次：并发打所有候选线路的真实接口，最快的顶到 host。
+     * 每次冷启动都跑（约 1~3 秒内完成，不阻塞 UI），上次的测速结果先生效，
+     * 测完如果名次变了会自动换线。
+     */
+    public static void pickBest(final Runnable done) {
+        POOL.execute(() -> {
+            try {
+                java.util.List<String> list;
+                synchronized (HOSTS) {
+                    list = new ArrayList<>(HOSTS);
+                }
+                if (list.isEmpty()) return;
+                java.util.List<Mirror.Line> ranked =
+                        Mirror.rank(Mirror.probe(list));
+                if (!ranked.isEmpty() && ranked.get(0).ms >= 0) {
+                    saveLines(ranked);
+                    remember(ranked.get(0).url);
+                }
+            } catch (Throwable ignored) {
+                // 测速失败继续用现有线路
+            } finally {
+                if (done != null) MAIN.post(done);
+            }
+        });
     }
 
     /**
@@ -161,19 +191,30 @@ public final class Api {
 
     /** 保存测速结果：线路顺序 + 延迟都落盘，重启后不用重测 */
     public static void saveLines(java.util.List<Mirror.Line> ls) {
-        if (prefs == null || ls == null) return;
+        if (prefs == null || ls == null || ls.isEmpty()) return;
         StringBuilder order = new StringBuilder();
         StringBuilder detail = new StringBuilder();
-        for (Mirror.Line l : ls) {
-            if (order.length() > 0) order.append(',');
-            order.append(l.url);
-            if (detail.length() > 0) detail.append(',');
-            detail.append(l.url).append('|').append(l.ms);
+        synchronized (HOSTS) {
+            HOSTS.clear();
+            for (Mirror.Line l : ls) {
+                HOSTS.add(l.url);
+                if (order.length() > 0) order.append(',');
+                order.append(l.url);
+                if (detail.length() > 0) detail.append(',');
+                detail.append(l.url).append('|').append(l.ms);
+            }
+            // 内置表里没测到的补在末尾，保证线路表永远不为空
+            for (String b : BUILTIN) {
+                if (!HOSTS.contains(b)) {
+                    HOSTS.add(b);
+                    if (order.length() > 0) order.append(',');
+                    order.append(b);
+                }
+            }
         }
         prefs.edit().putString("mirrors", order.toString())
                 .putString("lines", detail.toString())
                 .apply();
-        applyMirrors(order.toString());
     }
 
     /** 手动切线路：移到表首并立刻生效 */
@@ -390,10 +431,20 @@ public final class Api {
                     return o;
                 }
             } catch (Exception ignored) {
-                // 下一条线路
+                // 这条打不通：放表尾，后面的请求别在它身上反复等超时
+                demote(base);
             }
         }
         return tokenErr;
+    }
+
+    /** 失败线路降权：从当前 host 摘掉并挪到线路表末尾（只在本次运行内有效） */
+    private static void demote(String base) {
+        if (base == null) return;
+        if (base.equals(host)) host = null;
+        synchronized (HOSTS) {
+            if (HOSTS.size() > 1 && HOSTS.remove(base)) HOSTS.add(base);
+        }
     }
 
     /** 服务端说 token 不认时的几种说法 */
@@ -667,12 +718,20 @@ public final class Api {
 
     /** 把一条本地进度写进账号：POST /api/users/me/history {video_id,last_ep,total_ep} */
     public static void pushHistory(long videoId, int lastEp, int totalEp) {
+        pushHistory(videoId, lastEp, totalEp, 0L, 0L);
+    }
+
+    /** 带播放位置一起推（单位秒）；服务端不认的字段一般会被忽略，不影响老字段 */
+    public static void pushHistory(long videoId, int lastEp, int totalEp,
+                                   long posMs, long durMs) {
         if (!Auth.loggedIn() || videoId <= 0) return;
         JSONObject body = new JSONObject();
         try {
             body.put("video_id", videoId);
             body.put("last_ep", Math.max(1, lastEp));
             if (totalEp > 0) body.put("total_ep", totalEp);
+            if (posMs > 0) body.put("position", posMs / 1000L);
+            if (durMs > 0) body.put("duration", durMs / 1000L);
         } catch (Exception ignored) {
         }
         postAuth("/api/users/me/history", body, new Cb<JSONObject>() {

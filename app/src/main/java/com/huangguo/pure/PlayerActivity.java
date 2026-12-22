@@ -1578,7 +1578,7 @@ public class PlayerActivity extends Activity {
         if (dur <= 0) return;
         if (pos < 3000) return;
         Store.get(this).recordHistory(videoId, dramaTitle, cover, ep, pos, dur, epCount);
-        Api.pushHistory(videoId, ep, epCount);
+        // 观看历史只用本地库（带播放位置），不再往云端推
     }
 
     // ================================================================ 配置变化

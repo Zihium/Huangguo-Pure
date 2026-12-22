@@ -47,6 +47,9 @@ public class MineLibrary extends FrameLayout {
         String cover = "";
         String meta = "";
         int ep;
+        /** 上次看到的毫秒位置（观看历史续播 / 展示用） */
+        long posMs;
+        long durationMs;
         boolean hasNew;
         /** 正在下载：行内显示进度条 + 速度 */
         boolean downloading;
@@ -65,6 +68,8 @@ public class MineLibrary extends FrameLayout {
     private final Set<Integer> selected = new LinkedHashSet<>();
 
     private int mode = MODE_FAV;
+    /** 每次切分段/刷新 +1：异步回调回来发现对不上就丢掉，避免上一个分段的云端结果串到当前列表 */
+    private int loadGen = 0;
     private SwipeFrame swipeHost;
     private boolean selecting;
     private int lastToggled = -1;
@@ -270,6 +275,7 @@ public class MineLibrary extends FrameLayout {
     // ------------------------------------------------------------------ 数据
 
     private void load(int m) {
+        loadGen++;
         items.clear();
         selected.clear();
         empty.setText("加载中…");
@@ -283,7 +289,10 @@ public class MineLibrary extends FrameLayout {
     }
 
     private void loadFav() {
+        // 先铺本地收藏（含博客/专题），云端收藏回来再补
+        final java.util.Set<Long> haveIds = new java.util.HashSet<>();
         for (Object o : Store.get(getContext()).favorites()) {
+            if (o instanceof Models.Video) haveIds.add(((Models.Video) o).id);
             Item it = new Item();
             if (o instanceof Models.Video) {
                 Models.Video v = (Models.Video) o;
@@ -323,6 +332,64 @@ public class MineLibrary extends FrameLayout {
             items.add(it);
         }
         finish("还没有收藏，去详情页点 ★");
+
+        if (!Auth.loggedIn()) return;
+        final int g = loadGen;
+        // 云端收藏（其他设备点的）：本地没有的补进来
+        Api.me(new Api.Cb<org.json.JSONObject>() {
+            @Override
+            public void ok(org.json.JSONObject data) {
+                if (g != loadGen) return;
+                Models.Me me = Models.me(data);
+                for (Long vid : me.favoriteVideoIds) {
+                    if (vid != null && vid > 0 && haveIds.add(vid)) addCloudFavItem(vid, g);
+                }
+                if (!items.isEmpty()) empty.setVisibility(GONE);
+            }
+
+            @Override
+            public void err(String msg) {
+            }
+        });
+    }
+
+    /** 用详情补齐云端收藏那一条（本地没有时） */
+    private void addCloudFavItem(final long vid, final int g) {
+        if (g != loadGen) return;
+        Models.Detail c = cachedDetail(vid);
+        if (c != null) {
+            Item it = new Item();
+            it.kind = 10;
+            it.id = vid;
+            it.title = c.info.title;
+            it.cover = c.info.cover;
+            it.ep = c.info.epCount;
+            it.meta = "云端收藏";
+            items.add(it);
+            adapter.notifyDataSetChanged();
+            empty.setVisibility(GONE);
+            return;
+        }
+        Api.detail(vid, new Api.Cb<Models.Detail>() {
+            @Override
+            public void ok(Models.Detail d) {
+                if (g != loadGen) return;
+                Item it = new Item();
+                it.kind = 10;
+                it.id = vid;
+                it.title = d.info.title;
+                it.cover = d.info.cover;
+                it.ep = d.info.epCount;
+                it.meta = "云端收藏";
+                items.add(it);
+                adapter.notifyDataSetChanged();
+                empty.setVisibility(items.isEmpty() ? VISIBLE : GONE);
+            }
+
+            @Override
+            public void err(String msg) {
+            }
+        });
     }
 
     private void loadCache() {
@@ -391,65 +458,43 @@ public class MineLibrary extends FrameLayout {
         return best;
     }
 
+    /**
+     * 观看历史只读本机记录：集数、播放位置都在本地库里，离线可用，不依赖登录/云端。
+     * 云端历史接口只记了个 last_ep，没有进度秒数，混进来反而让「看到多久」时有时无。
+     */
     private void loadHistory() {
-        if (!Auth.loggedIn()) {
-            localHistory("未登录，显示本机记录");
-            return;
-        }
-        Api.cloudHistory(1, new Api.Cb<Models.HistoryPage>() {
-            @Override
-            public void ok(Models.HistoryPage hp) {
-                for (Models.HistoryItem h : hp.items) {
-                    Item it = new Item();
-                    it.kind = 20;
-                    it.id = h.videoId;
-                    it.title = h.title;
-                    it.cover = h.cover;
-                    it.ep = h.lastEp;
-                    StringBuilder sb = new StringBuilder();
-                    sb.append("上次看到第 ").append(Math.max(1, h.lastEp)).append(" 集");
-                    if (h.totalEp > 0) sb.append(" / 全 ").append(h.totalEp).append(" 集");
-                    if (!h.category.isEmpty()) sb.append("  ·  ").append(h.category);
-                    if (!h.updatedAt.isEmpty()) sb.append("  ·  ").append(h.updatedAt);
-                    it.meta = sb.toString();
-                    items.add(it);
-                }
-                if (items.isEmpty()) {
-                    localHistory("账号里还没有历史记录");
-                    return;
-                }
-                finish("还没有观看记录");
-            }
-
-            @Override
-            public void err(String msg) {
-                localHistory("云端历史不可用：" + msg);
-            }
-        });
-    }
-
-    private void localHistory(String why) {
         items.clear();
         for (Store.History h : Store.get(getContext()).history()) {
             if (h.type != Store.T_VIDEO) continue;
-            Item it = new Item();
-            it.kind = 20;
-            it.id = h.id;
-            it.title = h.title;
-            it.cover = h.cover;
-            it.ep = h.ep;
-            it.meta = "上次看到第 " + Math.max(1, h.ep) + " 集" + (h.epCount > 0
-                    ? " / 全 " + h.epCount + " 集" : "");
-            items.add(it);
+            items.add(historyItem(h));
         }
-        finish(why);
+        finish("还没有观看记录，播放几集就会出现在这里");
+    }
+
+    /** 本地观看记录 → 列表行（第 N 集 + 看到的具体时间） */
+    private Item historyItem(Store.History h) {
+        Item it = new Item();
+        it.kind = 20;
+        it.id = h.id;
+        it.title = h.title;
+        it.cover = h.cover;
+        it.ep = Math.max(1, h.ep);
+        it.posMs = Math.max(0L, h.positionMs);
+        it.durationMs = Math.max(0L, h.durationMs);
+        StringBuilder sb = new StringBuilder();
+        sb.append("上次看到第 ").append(it.ep).append(" 集");
+        if (it.posMs > 1000) sb.append("  ·  看到 ").append(Ui.hhmmss(it.posMs));
+        if (h.epCount > 0) sb.append("  ·  全 ").append(h.epCount).append(" 集");
+        it.meta = sb.toString();
+        return it;
     }
 
     private void loadLikes() {
         // 播放器点赞先写本地，这里先把本地那份铺出来：
         // 没登录、没网、云端还没同步完，都不会再显示成「空」
+        final int g = loadGen;
         final Set<Long> seen = new LinkedHashSet<>(Store.get(getContext()).likedVideoIds());
-        for (Long vid : seen) addLikedItem(vid);
+        for (Long vid : seen) addLikedItem(vid, g);
         if (seen.isEmpty()) {
             empty.setText(Auth.loggedIn() ? "还没有喜欢的剧集，播放页点「点赞」"
                     : "登录后可以查看账号里的喜欢");
@@ -463,9 +508,10 @@ public class MineLibrary extends FrameLayout {
         Api.me(new Api.Cb<org.json.JSONObject>() {
             @Override
             public void ok(org.json.JSONObject data) {
+                if (g != loadGen) return;
                 Models.Me me = Models.me(data);
                 for (Long vid : me.likeVideoIds) {
-                    if (seen.add(vid)) addLikedItem(vid);
+                    if (vid != null && seen.add(vid)) addLikedItem(vid, g);
                 }
                 adapter.notifyDataSetChanged();
                 if (items.isEmpty()) finish("还没有喜欢的剧集，播放页点「点赞」");
@@ -474,16 +520,44 @@ public class MineLibrary extends FrameLayout {
 
             @Override
             public void err(String msg) {
+                if (g != loadGen) return;
                 if (items.isEmpty()) finish("喜欢列表拉取失败：" + msg);
             }
         });
     }
 
+    /** 详情快照（详情页看过的剧有本地缓存）：命中就不用等网络 */
+    private Models.Detail cachedDetail(long vid) {
+        try {
+            String j = Store.get(getContext()).detailSnapshot(vid);
+            if (j == null || j.isEmpty()) return null;
+            Models.Detail d = Models.detail(new org.json.JSONObject(j));
+            return d != null && d.info != null && !d.info.title.isEmpty() ? d : null;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
     /** 用详情补齐标题与封面（单条失败就跳过） */
-    private void addLikedItem(final long vid) {
+    private void addLikedItem(final long vid, final int g) {
+        if (g != loadGen) return;
+        Models.Detail c = cachedDetail(vid);
+        if (c != null) {
+            Item it = new Item();
+            it.kind = 30;
+            it.id = vid;
+            it.title = c.info.title;
+            it.cover = c.info.cover;
+            it.meta = "已喜欢  ·  " + c.info.epText();
+            items.add(it);
+            adapter.notifyDataSetChanged();
+            empty.setVisibility(GONE);
+            return;
+        }
         Api.detail(vid, new Api.Cb<Models.Detail>() {
             @Override
             public void ok(Models.Detail d) {
+                if (g != loadGen) return;
                 Item it = new Item();
                 it.kind = 30;
                 it.id = vid;
@@ -603,17 +677,6 @@ public class MineLibrary extends FrameLayout {
                 break;
             case 20:
                 store.deleteHistory(Store.T_VIDEO, it.id);
-                if (Auth.loggedIn()) {
-                    Api.deleteHistory(it.id, new Api.Cb<org.json.JSONObject>() {
-                        @Override
-                        public void ok(org.json.JSONObject data) {
-                        }
-
-                        @Override
-                        public void err(String msg) {
-                        }
-                    });
-                }
                 break;
             case 30:
                 if (Auth.loggedIn()) {
@@ -764,6 +827,10 @@ public class MineLibrary extends FrameLayout {
                     PostActivity.open(c, it.id, it.title);
                 } else if (it.kind == 12) {
                     TopicActivity.open(c, "", it.title);
+                } else if (it.kind == 20) {
+                    // 观看历史：点一下直接接着上次的位置播，不用再进详情点一次
+                    PlayerActivity.open(c, it.id, it.title, Math.max(1, it.ep),
+                            Math.max(0L, it.posMs));
                 } else {
                     DetailActivity.open(c, it.id);
                 }

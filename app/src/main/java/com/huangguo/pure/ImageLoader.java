@@ -51,9 +51,17 @@ public final class ImageLoader {
     /** 内存缓存：首次使用时按设备内存创建（24MB 兜底） */
     private static volatile LruCache<String, Bitmap> CACHE;
 
-    /** 取图线程数按 CPU 核数走：4 核以下 3 条，避免和 UI/解码抢核心 */
+    /** 取图线程数按 CPU 核数走：3~6 条，太少时滚动首页十几张图会一张张排长队 */
     private static final ExecutorService POOL = Executors.newFixedThreadPool(
-            Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors() - 1)));
+            Math.max(3, Math.min(6, Runtime.getRuntime().availableProcessors())));
+
+    /** 图片专用 client：超时比接口短，单张封面慢不能拖住列表里的其它图 */
+    private static final okhttp3.OkHttpClient IMG_CLIENT = Api.CLIENT.newBuilder()
+            .connectTimeout(4, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
+            .dispatcher(new okhttp3.Dispatcher(java.util.concurrent.Executors
+                    .newFixedThreadPool(8)))
+            .build();
     /** 磁盘清理单独一条低优先级线程：扫目录 + 删文件不能占着取图线程 */
     private static final ExecutorService TRIM_POOL = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "img-disk-trim");
@@ -75,7 +83,25 @@ public final class ImageLoader {
     private static final AtomicBoolean trimRunning = new AtomicBoolean(false);
     private static volatile boolean configured;
 
+    private static android.content.Context appCtx;
+
     private ImageLoader() {
+    }
+
+    /** 诊断日志：写到 Android/data/<包名>/files/diag/img.log，release 也能看 */
+    static void diag(String line) {
+        android.content.Context c = appCtx;
+        if (c == null) return;
+        try {
+            File f = new File(c.getExternalFilesDir("diag"), "img.log");
+            File dir = f.getParentFile();
+            if (dir != null && !dir.exists()) dir.mkdirs();
+            try (FileOutputStream os = new FileOutputStream(f, true)) {
+                os.write((System.currentTimeMillis() % 1000000 + " " + line + "\n")
+                        .getBytes("UTF-8"));
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     // ------------------------------------------------------------------ 初始化
@@ -90,6 +116,7 @@ public final class ImageLoader {
             if (configured) return;
             configured = true;
             final Context app = c.getApplicationContext();
+            appCtx = app;
             int memCacheMb = 24;
             try {
                 ActivityManager am = (ActivityManager) app.getSystemService(Context.ACTIVITY_SERVICE);
@@ -131,8 +158,10 @@ public final class ImageLoader {
             } catch (Throwable ignored) {
                 // 注册失败不影响取图
             }
-            // 清掉上次异常退出留下的半张图（.tmp）
+            // 预热框图协议 + 清掉上次异常退出留下的半张图（.tmp）
             TRIM_POOL.execute(() -> {
+                // 协议里带解密 key：先把这次启动要用的 key 拿到，别等第一张图时才现拉
+                try { CryptoImage.sync(); } catch (Throwable ignored) { }
                 File d = dir(app);
                 File[] all = d.listFiles();
                 if (all == null) return;
@@ -195,7 +224,8 @@ public final class ImageLoader {
         }
         init(iv.getContext());
         iv.setTag(url);
-        Bitmap hit = cache().get(url);
+        final String key = keyOf(url);
+        Bitmap hit = cache().get(key);
         if (hit != null) {
             android.graphics.drawable.Drawable cur = iv.getDrawable();
             boolean same = cur instanceof android.graphics.drawable.BitmapDrawable
@@ -223,25 +253,34 @@ public final class ImageLoader {
     public static void prefetch(final Context c, final String url, final int targetW) {
         if (c == null || url == null || url.isEmpty()) return;
         init(c);
-        if (cache().get(url) != null) return;
+        if (cache().get(keyOf(url)) != null) return;
         final Context ctx = c.getApplicationContext();
         POOL.execute(() -> obtain(ctx, url, Math.max(320, targetW)));
     }
 
     // ------------------------------------------------------------------ 取图
 
+    /** 缓存 key：去掉 query。图床 URL 带 auth_key，每次刷新签名都变，
+     *  用整条 URL 当 key 会让缓存永远命中不了，每次开 App 所有封面重下。 */
+    private static String keyOf(String url) {
+        if (url == null) return "";
+        int q = url.indexOf('?');
+        return q > 0 ? url.substring(0, q) : url;
+    }
+
     private static Bitmap obtain(Context ctx, String url, int targetW) {
-        Object lock = lockFor(url);
+        final String key = keyOf(url);
+        Object lock = lockFor(key);
         try {
             synchronized (lock) {
-                Bitmap hit = cache().get(url);
+                Bitmap hit = cache().get(key);
                 if (hit != null) return hit;
 
-                File f = cacheFile(ctx, url, false);
+                File f = cacheFile(ctx, key, false);
                 Bitmap disk = f == null ? null : decodeFile(f, targetW);
                 if (disk != null) {
                     // 读命中不回写 lastModified：省一次元数据写入（fsync）
-                    cache().put(url, disk);
+                    cache().put(key, disk);
                     return disk;
                 }
 
@@ -249,12 +288,12 @@ public final class ImageLoader {
                 if (data == null || data.length == 0) return null;
                 Bitmap out = decodeBytes(data, targetW);
                 if (out == null) return null;
-                cache().put(url, out);
-                writeDisk(ctx, url, data);
+                cache().put(key, out);
+                writeDisk(ctx, key, data);
                 return out;
             }
         } finally {
-            LOCKS.remove(url, lock);
+            LOCKS.remove(key, lock);
         }
     }
 
@@ -264,29 +303,62 @@ public final class ImageLoader {
         return prev != null ? prev : fresh;
     }
 
-    private static byte[] fetchBytes(String url) {
-        CryptoImage.sync();
+    /** 图床轮换时给个备胎：把旧域名换成当前已知可用的图床域名，路径原样保留 */
+    private static String altImgUrl(String url) {
         try {
-            Request req = new Request.Builder()
-                    .url(url)
-                    .header("User-Agent", Api.UA)
-                    .header("Referer", Models.HOST + "/")
-                    .build();
-            try (Response resp = Api.CLIENT.newCall(req).execute()) {
-                if (!resp.isSuccessful() || resp.body() == null) return null;
-                InputStream in = resp.body().byteStream();
-                return CryptoImage.decode(CryptoImage.readAll(in));
-            }
-        } catch (Exception e) {
+            int i = url.indexOf("://");
+            if (i < 0) return null;
+            int j = url.indexOf('/', i + 3);
+            if (j < 0) return null;
+            String host = url.substring(i + 3, j);
+            String curHost = Models.IMG.replaceFirst("^https?://", "");
+            if (host.equals(curHost)) return null;
+            return "https://" + curHost + url.substring(j);
+        } catch (Throwable t) {
             return null;
         }
+    }
+
+    private static byte[] fetchBytes(String url) {
+        CryptoImage.sync();
+        // 弱网偶尔一次失败就放弃会让那张封面一直空着，重试一次；
+        // 原域名还连不上就换当前图床域名再试一次
+        for (int attempt = 0; attempt < 3; attempt++) {
+            String cur = url;
+            if (attempt == 2) {
+                String alt = altImgUrl(url);
+                if (alt == null) break;
+                cur = alt;
+            }
+            try {
+                Request req = new Request.Builder()
+                        .url(cur)
+                        .header("User-Agent", Api.UA)
+                        .header("Referer", Models.HOST + "/")
+                        .build();
+                try (Response resp = IMG_CLIENT.newCall(req).execute()) {
+                    if (!resp.isSuccessful() || resp.body() == null) {
+                        continue;
+                    }
+                    InputStream in = resp.body().byteStream();
+                    byte[] raw = CryptoImage.readAll(in);
+                    if (raw.length > 0) {
+                        return CryptoImage.decode(raw);
+                    }
+                }
+            } catch (Exception e) {
+            }
+        }
+        return null;
     }
 
     private static Bitmap decodeBytes(byte[] data, int targetW) {
         BitmapFactory.Options bounds = new BitmapFactory.Options();
         bounds.inJustDecodeBounds = true;
         BitmapFactory.decodeByteArray(data, 0, data.length, bounds);
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+            return null;
+        }
         BitmapFactory.Options opt = new BitmapFactory.Options();
         opt.inSampleSize = sampleOf(bounds.outWidth, targetW);
         opt.inPreferredConfig = Bitmap.Config.RGB_565;

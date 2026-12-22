@@ -70,9 +70,13 @@ public final class CryptoImage {
             Cipher c = Cipher.getInstance("AES/CBC/NoPadding");
             SecretKeySpec ks = new SecretKeySpec(key.getBytes("UTF-8"), "AES");
             c.init(Cipher.DECRYPT_MODE, ks, new IvParameterSpec(iv.getBytes("UTF-8")));
-            return unpad(c.doFinal(raw));
+            byte[] out = unpad(c.doFinal(raw));
+            Log.d("CryptoImage", "decrypt raw=" + raw.length + " out=" + out.length
+                    + " head=" + Integer.toHexString(out[0] & 0xFF)
+                    + Integer.toHexString(out[1] & 0xFF));
+            return out;
         } catch (Exception e) {
-            Log.w("CryptoImage", "decrypt failed: " + e);
+            Log.w("CryptoImage", "decrypt failed enc=" + raw.length + ": " + e);
             return raw;
         }
     }
