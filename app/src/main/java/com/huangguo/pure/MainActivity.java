@@ -206,13 +206,16 @@ public class MainActivity extends AppCompatActivity {
         ViewCompat.setOnApplyWindowInsetsListener(root, new androidx.core.view.OnApplyWindowInsetsListener() {
             @Override
             public WindowInsetsCompat onApplyWindowInsets(View v, @NonNull WindowInsetsCompat insets) {
-                Insets sys = insets.getInsets(WindowInsetsCompat.Type.systemBars());
+                Insets sys = insets.getInsets(WindowInsetsCompat.Type.systemBars()
+                        | WindowInsetsCompat.Type.displayCutout());
                 insetTop = sys.top;
                 insetBottom = sys.bottom;
                 // 不再给 container 让状态栏：每个页面的顶栏本身覆盖到状态栏顶端，
                 // 上面那一块由液态玻璃填满，页面内容从顶栏下沿开始。
                 container.setPadding(0, 0, 0, 0);
-                navWrap.setPadding(0, 0, 0, Math.max(sys.bottom, Ui.dp(MainActivity.this, 8)));
+                // 折叠屏横过来时内屏摄像头挖孔在侧边：页面与 Dock 都要让开左右 cutout
+                pageHost.setPadding(sys.left, 0, sys.right, 0);
+                navWrap.setPadding(sys.left, 0, sys.right, Math.max(sys.bottom, Ui.dp(MainActivity.this, 8)));
                 // 搜索页是沉浸式的：层铺满整屏，安全区垫在页面里，状态栏那一块由极光填满
                 if (searchPage != null) {
                     searchPage.applyInsets(sys.top, Math.max(sys.bottom, Ui.dp(MainActivity.this, 8)));
@@ -302,10 +305,16 @@ public class MainActivity extends AppCompatActivity {
         int overflow = Ui.dp(this, 14);
         FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, barH + overflow * 2);
+        blp.gravity = Gravity.CENTER_HORIZONTAL;
         blp.leftMargin = Ui.dp(this, 18);
         blp.rightMargin = Ui.dp(this, 18);
         blp.bottomMargin = 0;
         navWrap.addView(dockView, blp);
+        // 展开 / 折叠改变窗口宽度时重算 Dock 宽度（展开态限宽居中，不拉成一条长条）
+        navWrap.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            if (r - l != or - ol) applyDockWidth(r - l);
+        });
+        navWrap.post(() -> applyDockWidth(navWrap.getWidth()));
 
         dockBackdrop.setTarget(dockView);
         applyDockTheme();
@@ -316,6 +325,28 @@ public class MainActivity extends AppCompatActivity {
                 java.util.Arrays.asList(LABELS), icons, this::select);
         dockView.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) ->
                 dockBackdrop.refresh());
+    }
+
+    /** 折叠屏展开态 Dock 限宽 460dp 居中；外屏 / 普通手机保持原来的左右 18dp 边距 */
+    private void applyDockWidth(int navW) {
+        if (dockView == null || dockView.getLayoutParams() == null) return;
+        if (!(dockView.getLayoutParams() instanceof FrameLayout.LayoutParams)) return;
+        if (navW <= 0) navW = root != null ? root.getWidth() : 0;
+        if (navW <= 0) return;
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) dockView.getLayoutParams();
+        int margin = Ui.dp(this, 18);
+        int avail = Math.max(0, navW - margin * 2);
+        int target = Ui.isWide(this) ? Math.min(avail, Ui.dp(this, 460)) : avail;
+        if (target <= 0) target = ViewGroup.LayoutParams.MATCH_PARENT;
+        boolean narrow = !Ui.isWide(this);
+        if (lp.width != target || lp.leftMargin != (narrow ? margin : 0)
+                || lp.rightMargin != (narrow ? margin : 0)) {
+            lp.width = target;   // MATCH_PARENT 时左右 margin 保留 18dp
+            lp.gravity = Gravity.CENTER_HORIZONTAL;
+            lp.leftMargin = narrow ? margin : 0;
+            lp.rightMargin = narrow ? margin : 0;
+            dockView.setLayoutParams(lp);
+        }
     }
 
     /** 主题切换 / 重建时同步 Dock 配色（Compose 状态，主线程写） */
@@ -415,7 +446,10 @@ public class MainActivity extends AppCompatActivity {
         if (Theme.isDark(this) != Ui.darkGlass) {
             // 先换调色板再重建：只 recreate 不换色，会先渲染出一帧旧配色的花屏
             Ui.retheme(this);
+            return;
         }
+        // 折叠 / 展开 / 旋转：列数由 PagedGrid 自己按新宽度重算，这里只重排 Dock 宽度
+        if (navWrap != null) navWrap.post(() -> applyDockWidth(navWrap.getWidth()));
     }
 
     /** 液态玻璃风格的外观下拉菜单：跟随系统 / 浅色 / 深色 */

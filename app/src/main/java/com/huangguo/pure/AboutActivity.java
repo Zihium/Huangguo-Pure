@@ -70,6 +70,7 @@ public class AboutActivity extends AppCompatActivity {
         // 状态栏高度只算一次，返回键/标题垂直居中，透明无分隔线
         int barH = GlassHeader.statusBarHeight(this) + dp(54);
         content.setPadding(0, barH, 0, 0);
+        Ui.applyReadableWidth(content, 640);
 
         LinearLayout bar = Ui.row(this);
         bar.setPadding(dp(14), 0, dp(14), 0);

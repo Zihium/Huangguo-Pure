@@ -22,6 +22,9 @@ public class PagedGrid extends FrameLayout {
     private final TextView loadingTip;
     private final FeedAdapter adapter;
     private final GridLayoutManager glm;
+    /** 手机竖屏基准列数；宽屏按可用宽度自动增加列数 */
+    private final int minSpan;
+    private int span;
 
     private Source source;
     private int page = 0;
@@ -44,6 +47,8 @@ public class PagedGrid extends FrameLayout {
 
     public PagedGrid(Context c, int span, FeedAdapter.OnOpen open) {
         super(c);
+        minSpan = Math.max(1, span);
+        this.span = minSpan;
         adapter = new FeedAdapter(span, open);
         rv = new RecyclerView(c);
         glm = new GridLayoutManager(c, span);
@@ -93,6 +98,31 @@ public class PagedGrid extends FrameLayout {
                 }
             }
         });
+    }
+
+    @Override
+    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        super.onSizeChanged(w, h, oldw, oldh);
+        updateColumns(w);
+    }
+
+    /**
+     * 按可用宽度实时决定列数：折叠外屏 / 普通手机保持传进来的基准列数；
+     * 展开态大屏按每列约 168dp 自动加列（698dp 宽 → 4 列）。
+     */
+    private void updateColumns(int widthPx) {
+        if (widthPx <= 0) return;
+        float dpW = widthPx / getResources().getDisplayMetrics().density;
+        int target = Math.max(minSpan, Math.round(dpW / 168f));
+        target = Math.min(target, 6);
+        // 每列至少留约 112dp，避免超宽屏排得过密
+        target = Math.min(target, Math.max(minSpan, (int) (dpW / 112f)));
+        if (target == span) return;
+        span = target;
+        adapter.setSpan(span);
+        glm.setSpanCount(span);
+        rv.setRecycledViewPool(pool(span));
+        adapter.notifyDataSetChanged();
     }
 
     public FeedAdapter adapter() {

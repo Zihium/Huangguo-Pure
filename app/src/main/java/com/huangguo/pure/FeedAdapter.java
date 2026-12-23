@@ -72,11 +72,16 @@ public class FeedAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
 
     private final List<Row> rows = new ArrayList<>();
     private final OnOpen open;
-    private final int span;
+    private int span;
 
     public FeedAdapter(int span, OnOpen open) {
         this.span = span;
         this.open = open;
+    }
+
+    /** 折叠屏展开 / 折回时更新每行列数（整行卡片也随之撑满新的列数） */
+    public void setSpan(int span) {
+        this.span = Math.max(1, span);
     }
 
     public List<Row> rows() {

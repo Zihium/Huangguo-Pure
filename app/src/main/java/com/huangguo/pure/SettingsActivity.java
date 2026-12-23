@@ -42,18 +42,30 @@ public class SettingsActivity extends AppCompatActivity {
         root.addView(new Aurora(this), new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
+        // 展开态 / 平板：顶栏与设置列表一起收进 640dp 居中栏（与「我的」页同宽），
+        // 折回外屏或分屏变窄时自动铺满整宽
+        int screenW = getResources().getDisplayMetrics().widthPixels;
+        FrameLayout column = new FrameLayout(this);
+        FrameLayout.LayoutParams colLp = new FrameLayout.LayoutParams(
+                Math.min(screenW, Ui.dp(this, 640)), ViewGroup.LayoutParams.MATCH_PARENT,
+                Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        root.addView(column, colLp);
+
         int barH = GlassHeader.statusBarHeight(this) + Ui.dp(this, 54);
 
+        // 滚动区从顶栏下沿开始：滚到底时内容不会跑到透明顶栏后面和标题叠字
         ScrollView sv = new ScrollView(this);
         sv.setFillViewport(true);
-        root.addView(sv, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        FrameLayout.LayoutParams svLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        svLp.topMargin = barH;
+        column.addView(sv, svLp);
 
         LinearLayout content = Ui.col(this);
-        content.setPadding(0, barH, 0, Ui.dp(this, 30));
+        content.setPadding(0, 0, 0, Ui.dp(this, 30));
         sv.addView(content);
 
-        buildTopBar(root, barH);
+        buildTopBar(column, barH);
 
         LinearLayout card = Ui.col(this);
         card.setPadding(Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4));
@@ -106,6 +118,39 @@ public class SettingsActivity extends AppCompatActivity {
         foot.setGravity(Gravity.CENTER);
         foot.setPadding(0, Ui.dp(this, 24), 0, Ui.dp(this, 24));
         content.addView(foot);
+
+        // 内屏挖孔在侧边时让开 cutout；底部给手势导航条留安全距离，最后一行不压条；
+        // 折叠 / 展开 / 分屏改变宽度时按可用宽度重算居中栏（本页 configChanges 不重建）
+        final int[] insetLR = new int[2];
+        final Runnable fitColumn = () -> {
+            int w = root.getWidth() - insetLR[0] - insetLR[1];
+            if (w <= 0) return;
+            int want = Math.min(w, Ui.dp(this, 640));
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) column.getLayoutParams();
+            if (lp.width != want) {
+                lp.width = want;
+                lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+                column.setLayoutParams(lp);
+                // 同 applyReadableWidth：布局回调里改 LayoutParams 可能被吞掉这一帧的重排
+                column.post(column::requestLayout);
+            }
+        };
+        root.addOnLayoutChangeListener((v, l, t, r, bb, ol, ot, or, ob) -> fitColumn.run());
+
+        androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(root, (v, insets) -> {
+            androidx.core.graphics.Insets sys = insets.getInsets(
+                    androidx.core.view.WindowInsetsCompat.Type.systemBars()
+                            | androidx.core.view.WindowInsetsCompat.Type.displayCutout());
+            insetLR[0] = sys.left;
+            insetLR[1] = sys.right;
+            int bottom = Math.max(Ui.dp(this, 30), sys.bottom + Ui.dp(this, 18));
+            if (content.getPaddingBottom() != bottom) {
+                content.setPadding(content.getPaddingLeft(), 0,
+                        content.getPaddingRight(), bottom);
+            }
+            fitColumn.run();
+            return insets;
+        });
     }
 
     // ------------------------------------------------------------------ 顶栏
@@ -114,7 +159,7 @@ public class SettingsActivity extends AppCompatActivity {
         LinearLayout bar = Ui.row(this);
         // 透明顶栏：与页面背景同色、无边框；状态栏高度由 wrap 的高度承担，
         // bar 只负责 54dp 的标题行，再 padding 一层状态栏高度就会错位下坠
-        bar.setPadding(Ui.dp(this, 14), 0, Ui.dp(this, 14), 0);
+        bar.setPadding(Ui.dp(this, 16), 0, Ui.dp(this, 16), 0);
 
         FrameLayout back = new FrameLayout(this);
         back.setBackground(new GlassDrawable(Ui.dp(this, 20)));

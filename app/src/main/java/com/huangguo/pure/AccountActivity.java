@@ -65,6 +65,7 @@ public class AccountActivity extends AppCompatActivity {
 
         LinearLayout content = Ui.col(this);
         content.setPadding(0, barH, 0, Ui.dp(this, 30));
+        Ui.applyReadableWidth(content, 640);
         sv.addView(content);
 
         buildTopBar(root, barH);

@@ -36,13 +36,19 @@ public class MinePage extends FrameLayout implements PullRefresh.Refreshable {
 
         root.addView(Chrome.titleBar(c, "我的", "本地 · 不上传"));
 
+        // 折叠屏展开 / 宽屏：账号卡、设置行、列表统一限宽居中，外屏不留白
+        LinearLayout body = Ui.col(c);
+        root.addView(body, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        Ui.applyReadableWidth(body, 640);
+
         accountRow = buildAccount(c);
         LinearLayout.LayoutParams alp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         alp.leftMargin = Ui.dp(c, 16);
         alp.rightMargin = Ui.dp(c, 16);
         alp.bottomMargin = Ui.dp(c, 8);
-        root.addView(accountRow, alp);
+        body.addView(accountRow, alp);
         paintAccount();
 
         LinearLayout settingsRow = buildSettingsRow(c);
@@ -51,12 +57,12 @@ public class MinePage extends FrameLayout implements PullRefresh.Refreshable {
         slp.leftMargin = Ui.dp(c, 16);
         slp.rightMargin = Ui.dp(c, 16);
         slp.bottomMargin = Ui.dp(c, 8);
-        root.addView(settingsRow, slp);
+        body.addView(settingsRow, slp);
 
 
         // 收藏 / 历史 / 喜欢 / 离线缓存 全部就地切换，不再各开一个页面
         library = new MineLibrary(c);
-        root.addView(library, new LinearLayout.LayoutParams(
+        body.addView(library, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         paintAccount();

@@ -166,6 +166,10 @@ public class PlayerActivity extends Activity {
             new java.util.HashMap<>();
     private LinearLayout topBar;
     private LinearLayout sideCol;
+    /** 展开态宽屏 + 横屏画面：右侧竖排操作挪到下方信息区，不再压画面 */
+    private boolean wideLand;
+    /** 展开态宽屏 + 竖屏画面：画面按整屏高度铺满、水平居中，左右留黑边，上下不再留黑 */
+    private boolean widePort;
     private LinearLayout infoCol;
     private LinearLayout bottomBar;
     private FrameLayout centerWrap;
@@ -380,6 +384,10 @@ public class PlayerActivity extends Activity {
         videoView.addOnLayoutChangeListener((v, l, t, r, bt, ol, ot, or2, obt) -> {
             if (r - l != or2 - ol || bt - t != obt - ot) applyVideoAspect();
         });
+        // 屏幕尺寸变化（折叠/展开）时重排竖屏画面；监听只挂一次，避免每次重建叠加
+        root.addOnLayoutChangeListener((v, rl, rt, rr, rb, orl, ort, orr, orb) -> {
+            if (!isLandscape()) layoutPortraitVideo();
+        });
 
         buildUi();
         installGestures();
@@ -432,7 +440,7 @@ public class PlayerActivity extends Activity {
                 } else {
                     videoAspect = 0f;
                 }
-                applyVideoAspect();
+                syncWideLayout();
             }
 
             @Override
@@ -509,6 +517,57 @@ public class PlayerActivity extends Activity {
     private boolean isLandscape() {
         return getResources().getConfiguration().orientation
                 == Configuration.ORIENTATION_LANDSCAPE;
+    }
+
+    /** 当前画幅设置下的实际画面宽高比（0 = 视频尺寸还没回来） */
+    private float effectiveAspect() {
+        if (displayMode == 2) return 16f / 9f;
+        if (displayMode == 3) return 4f / 3f;
+        return videoAspect;
+    }
+
+    /**
+     * 宽屏（折叠屏展开 / 平板）竖持 + 横屏画面：走「宽屏横屏」版式。
+     * 16:9 画面在近方形的展开内屏上铺满整宽后，上下还有大片黑区，
+     * 把点赞/评论/收藏/分享收进下方信息区，不再叠在画面上挡人脸。
+     */
+    private boolean wantWideLandscape() {
+        if (!Ui.isWide(this) || isLandscape()) return false;
+        return effectiveAspect() > 1.02f;
+    }
+
+    /**
+     * 宽屏（折叠屏展开 / 平板）竖持 + 竖屏画面：画面按整屏高度铺满、水平居中，
+     * 只在左右留黑边；顶栏 / 右侧操作 / 底部信息照旧叠在画面上。
+     */
+    private boolean wantWidePort() {
+        if (!Ui.isWide(this) || isLandscape()) return false;
+        return effectiveAspect() <= 1.02f;
+    }
+
+    /** 视频尺寸 / 画幅变化后，版式需要切就整页重建，否则只重排画面 */
+    private void syncWideLayout() {
+        boolean wl = wantWideLandscape();
+        boolean wp = wantWidePort();
+        if (wl != wideLand || wp != widePort) {
+            buildUi();
+            restoreUiState();
+        } else {
+            applyVideoAspect();
+        }
+    }
+
+    /** 展开态上底部弹层 / 弹窗限宽 520dp 居中，折叠外屏与普通手机保持全宽 */
+    private int sheetWidthPx() {
+        if (!Ui.isWide(this)) return ViewGroup.LayoutParams.MATCH_PARENT;
+        int sw = getResources().getDisplayMetrics().widthPixels;
+        return Math.min(sw - Ui.dp(this, 48), Ui.dp(this, 520));
+    }
+
+    /** 弹层内部网格（选集 / 下载）可用于算格子宽度的容器宽度 */
+    private int sheetContentWidthPx() {
+        if (Ui.isWide(this)) return sheetWidthPx();
+        return getResources().getDisplayMetrics().widthPixels;
     }
 
     /**
@@ -635,6 +694,8 @@ public class PlayerActivity extends Activity {
             ((ViewGroup) videoView.getParent()).removeView(videoView);
         }
 
+        wideLand = wantWideLandscape();
+        widePort = wantWidePort();
         if (isLandscape()) buildLandscape();
         else buildPortrait();
 
@@ -651,9 +712,6 @@ public class PlayerActivity extends Activity {
         installInsets();
         videoView.post(this::applyVideoAspect);
         root.post(this::resetCards);
-        root.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or2, ob) -> {
-            if (!isLandscape()) layoutPortraitVideo();
-        });
         syncCenter();
         updateCastBar();
         if (castRemoteOpen) showCastRemote();
@@ -671,12 +729,14 @@ public class PlayerActivity extends Activity {
         FrameLayout.LayoutParams hlp = (FrameLayout.LayoutParams) videoHost.getLayoutParams();
         // 铺满全屏：画面铺到整块屏幕（顶栏与信息区叠在画面上）
         boolean fillMode = displayMode == 1;
-        int top = fillMode ? 0 : insetTop + Ui.dp(this, 46);
-        int bottom = fillMode ? 0 : stackH;
+        // 宽屏竖屏版式：画面区占满整屏高度（顶栏 / 信息区叠在画面上），上下不再留黑
+        int top = (fillMode || widePort) ? 0 : insetTop + Ui.dp(this, 46);
+        int bottom = (fillMode || widePort) ? 0 : stackH;
         if (hlp.topMargin != top || hlp.bottomMargin != bottom) {
             hlp.topMargin = top;
             hlp.bottomMargin = bottom;
             videoHost.setLayoutParams(hlp);
+            videoHost.post(videoHost::requestLayout);
         }
 
         // 用屏幕尺寸推算可用区域：setLayoutParams 之后 getHeight() 还是旧值，
@@ -701,6 +761,7 @@ public class PlayerActivity extends Activity {
                 fill.gravity = Gravity.CENTER;
                 fill.bottomMargin = 0;
                 videoView.setLayoutParams(fill);
+                videoView.post(videoView::requestLayout);
             }
             if (Math.abs(videoView.getScaleX() - scale) > 0.001f) {
                 videoView.setScaleX(scale);
@@ -720,8 +781,8 @@ public class PlayerActivity extends Activity {
         int w;
         int h;
         int gravity;
-        if (aspect > 1.02f) {
-            // 横屏画幅：等比完整显示，底边贴住信息区
+        if (aspect > 1.02f || Ui.isWide(this)) {
+            // 横屏画幅，或折叠屏展开态（屏幕接近方形）：等比完整显示，不裁不拉伸
             w = Math.min(pw, Math.round(ph * aspect));
             h = Math.round(w / aspect);
             gravity = Gravity.CENTER;
@@ -739,6 +800,12 @@ public class PlayerActivity extends Activity {
             vlp.gravity = gravity;
             vlp.bottomMargin = 0;
             videoView.setLayoutParams(vlp);
+            // 本方法可能跑在根布局的 OnLayoutChangeListener 里（折叠/展开当帧），
+            // setLayoutParams 带出的 requestLayout 会被当前遍历吞掉，
+            // 画面停在旧尺寸（如 MATCH_PARENT 满屏）被拉伸；下一帧补一次重排
+            videoView.post(videoView::requestLayout);
+        } else if (videoView.getWidth() != w || videoView.getHeight() != h) {
+            videoView.post(videoView::requestLayout);
         }
         syncFullRow();
         positionSideCol();
@@ -764,6 +831,8 @@ public class PlayerActivity extends Activity {
         }
 
         FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) videoView.getLayoutParams();
+        int oldW = lp.width;
+        int oldH = lp.height;
         if (displayMode == 1) {
             lp.width = ViewGroup.LayoutParams.MATCH_PARENT;
             lp.height = ViewGroup.LayoutParams.MATCH_PARENT;
@@ -785,7 +854,10 @@ public class PlayerActivity extends Activity {
             }
         }
         lp.gravity = Gravity.CENTER;
-        videoView.setLayoutParams(lp);
+        if (lp.width != oldW || lp.height != oldH) {
+            videoView.setLayoutParams(lp);
+            videoView.post(videoView::requestLayout);
+        }
     }
 
     /** 只按画面实际形状判断：宽大于高才给「全屏观看」入口 */
@@ -1042,12 +1114,15 @@ public class PlayerActivity extends Activity {
     private void buildEpisodeGrid() {
         if (epGrid == null) return;
         epGrid.removeAllViews();
-        int col = 5;
         int gap = Ui.dp(this, 8);
         int screen = isLandscape()
                 ? (int) (getResources().getDisplayMetrics().widthPixels * 0.46f)
-                : getResources().getDisplayMetrics().widthPixels;
-        int cellW = (screen - Ui.dp(this, 40) - gap * (col - 1)) / col;
+                : sheetContentWidthPx();
+        // 展开态弹层限宽后按容器宽度增列（外屏/手机保持 5 列）
+        int col = isLandscape() ? 5 : Math.max(5, Math.min(8,
+                (int) Math.floor(screen / (float) Ui.dp(this, 64))));
+        epGrid.setColumnCount(col);
+        int cellW = Math.max(1, (screen - Ui.dp(this, 40) - gap * (col - 1)) / col);
         for (int i = 0; i < episodes.size(); i++) {
             final int num = episodes.get(i).ep;
             TextView chip = Ui.text(this, String.valueOf(num), 12f,
@@ -1939,33 +2014,35 @@ public class PlayerActivity extends Activity {
         mlp.leftMargin = Ui.dp(this, 2);
         topBar.addView(iconHit(R.drawable.ic_more, 22, this::toggleMore), mlp);
 
-        // ② 右侧竖排
-        sideCol = Ui.col(this);
-        sideCol.setGravity(Gravity.CENTER_HORIZONTAL);
-        FrameLayout.LayoutParams slp = new FrameLayout.LayoutParams(
-                Ui.dp(this, 78), ViewGroup.LayoutParams.WRAP_CONTENT);
-        slp.gravity = Gravity.END | Gravity.BOTTOM;
-        stage.addView(sideCol, slp);
+        // ② 右侧竖排（宽屏横屏画面时收进下方信息区，不压画面）
+        if (!wideLand) {
+            sideCol = Ui.col(this);
+            sideCol.setGravity(Gravity.CENTER_HORIZONTAL);
+            FrameLayout.LayoutParams slp = new FrameLayout.LayoutParams(
+                    Ui.dp(this, 78), ViewGroup.LayoutParams.WRAP_CONTENT);
+            slp.gravity = Gravity.END | Gravity.BOTTOM;
+            stage.addView(sideCol, slp);
 
-        favIcon = new ImageView(this);
-        favText = new TextView(this);
-        sideCol.addView(sideAction(favIcon, favText, R.drawable.ic_star, "收藏",
-                this::toggleFavorite));
+            favIcon = new ImageView(this);
+            favText = new TextView(this);
+            sideCol.addView(sideAction(favIcon, favText, R.drawable.ic_star, "收藏",
+                    this::toggleFavorite));
 
-        ImageView commentIcon = new ImageView(this);
-        commentText = new TextView(this);
-        sideCol.addView(sideAction(commentIcon, commentText, R.drawable.ic_comment_filled,
-                "评论", this::openComments));
+            ImageView commentIcon = new ImageView(this);
+            commentText = new TextView(this);
+            sideCol.addView(sideAction(commentIcon, commentText, R.drawable.ic_comment_filled,
+                    "评论", this::openComments));
 
-        likeIcon = new ImageView(this);
-        likeText = new TextView(this);
-        sideCol.addView(sideAction(likeIcon, likeText, R.drawable.ic_heart, "点赞",
-                this::toggleLike));
+            likeIcon = new ImageView(this);
+            likeText = new TextView(this);
+            sideCol.addView(sideAction(likeIcon, likeText, R.drawable.ic_heart, "点赞",
+                    this::toggleLike));
 
-        ImageView shareIcon = new ImageView(this);
-        TextView shareText = new TextView(this);
-        sideCol.addView(sideAction(shareIcon, shareText, R.drawable.ic_share_arrow, "分享",
-                this::showShareSheet));
+            ImageView shareIcon = new ImageView(this);
+            TextView shareText = new TextView(this);
+            sideCol.addView(sideAction(shareIcon, shareText, R.drawable.ic_share_arrow, "分享",
+                    this::showShareSheet));
+        }
 
         // ③ 底部信息 + 控制
         bottomBar = Ui.col(this);
@@ -1982,25 +2059,27 @@ public class PlayerActivity extends Activity {
             }
         });
 
-        fullRow = Ui.row(this);
-        fullRow.setGravity(Gravity.CENTER);
-        fullRow.setVisibility(View.GONE);
-        LinearLayout.LayoutParams flp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        flp.bottomMargin = Ui.dp(this, 8);
-        FrameLayout.LayoutParams frp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        frp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
-        // 挂到 stage 上：上下滑切集时跟着整页一起走
-        stage.addView(fullRow, frp);
+        if (!wideLand) {
+            fullRow = Ui.row(this);
+            fullRow.setGravity(Gravity.CENTER);
+            fullRow.setVisibility(View.GONE);
+            LinearLayout.LayoutParams flp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            flp.bottomMargin = Ui.dp(this, 8);
+            FrameLayout.LayoutParams frp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            frp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+            // 挂到 stage 上：上下滑切集时跟着整页一起走
+            stage.addView(fullRow, frp);
 
-        TextView fullBtn = Ui.text(this, "⛶  全屏观看", 12f, 0xFFFFFFFF);
-        fullBtn.setGravity(Gravity.CENTER);
-        fullBtn.setPadding(Ui.dp(this, 12), Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 6));
-        fullBtn.setBackground(Ui.round(0x66000000, Ui.dp(this, 14)));
-        fullBtn.setOnClickListener(v -> setRequestedOrientation(
-                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE));
-        fullRow.addView(fullBtn);
+            TextView fullBtn = Ui.text(this, "⛶  全屏观看", 12f, 0xFFFFFFFF);
+            fullBtn.setGravity(Gravity.CENTER);
+            fullBtn.setPadding(Ui.dp(this, 12), Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 6));
+            fullBtn.setBackground(Ui.round(0x66000000, Ui.dp(this, 14)));
+            fullBtn.setOnClickListener(v -> setRequestedOrientation(
+                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE));
+            fullRow.addView(fullBtn);
+        }
 
         LinearLayout titleRow = Ui.row(this);
         titleRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -2041,6 +2120,48 @@ public class PlayerActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         hotRow.addView(hotLine, hlp);
 
+        // 宽屏横屏画面：点赞 / 评论 / 收藏 / 分享 横排收进信息区（原本是右侧竖排，会压住画面）
+        if (wideLand) {
+            LinearLayout tools = Ui.row(this);
+            tools.setGravity(Gravity.CENTER_VERTICAL);
+            LinearLayout.LayoutParams trp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                    Ui.dp(this, 34));
+            trp.topMargin = Ui.dp(this, 6);
+            bottomBar.addView(tools, trp);
+
+            likeIcon = new ImageView(this);
+            likeText = new TextView(this);
+            tools.addView(landTool(likeIcon, likeText, R.drawable.ic_heart, "点赞",
+                    this::toggleLike), landLp(0));
+
+            ImageView commentIcon = new ImageView(this);
+            commentText = new TextView(this);
+            tools.addView(landTool(commentIcon, commentText, R.drawable.ic_comment_filled,
+                    "评论", this::openComments), landLp(22));
+
+            favIcon = new ImageView(this);
+            favText = new TextView(this);
+            tools.addView(landTool(favIcon, favText, R.drawable.ic_star, "收藏",
+                    this::toggleFavorite), landLp(22));
+
+            ImageView shareIcon = new ImageView(this);
+            TextView shareText = new TextView(this);
+            tools.addView(landTool(shareIcon, shareText, R.drawable.ic_share_arrow, "分享",
+                    this::showShareSheet), landLp(22));
+
+            View toolsFill = new View(this);
+            LinearLayout.LayoutParams tflp = Ui.lp(0, 1);
+            tflp.weight = 1f;
+            tools.addView(toolsFill, tflp);
+
+            TextView fullBtn = Ui.text(this, "⛶ 全屏", 11.5f, 0xFFFFFFFF);
+            fullBtn.setGravity(Gravity.CENTER);
+            fullBtn.setPadding(Ui.dp(this, 12), Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 6));
+            fullBtn.setBackground(Ui.round(0x33FFFFFF, Ui.dp(this, 14)));
+            fullBtn.setOnClickListener(v -> setRequestedOrientation(
+                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE));
+            tools.addView(fullBtn);
+        }
 
         seek = buildSeek();
         LinearLayout.LayoutParams skp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
@@ -2831,8 +2952,8 @@ public class PlayerActivity extends Activity {
                 Ui.dp(this, 20) + insetBottom);
         box.setClickable(true);
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.gravity = Gravity.BOTTOM;
+                sheetWidthPx(), ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
         shareLayer.addView(box, lp);
 
         LinearLayout head = Ui.row(this);
@@ -2914,9 +3035,9 @@ public class PlayerActivity extends Activity {
         holder.setBackground(Ui.round(Ui.darkGlass ? 0xFF1B1B1D : 0xFFFFFFFF, Ui.dp(this, 18)));
         holder.setClickable(true);
         int h = (int) (getResources().getDisplayMetrics().heightPixels * 0.62f);
+        if (Ui.isWide(this)) h = Math.min(h, Ui.dp(this, 560));
         FrameLayout.LayoutParams hlp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, h);
-        hlp.gravity = Gravity.BOTTOM;
+                sheetWidthPx(), h, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
         moreLayer.addView(holder, hlp);
 
         LinearLayout box = Ui.col(this);
@@ -3417,15 +3538,24 @@ public class PlayerActivity extends Activity {
         int screenW = getResources().getDisplayMetrics().widthPixels;
         int screenH = getResources().getDisplayMetrics().heightPixels;
         if (fromRight) {
-            lp.width = land ? (int) (screenW * 0.46f) : (int) (screenW * 0.92f);
+            if (land) {
+                lp.width = (int) (screenW * 0.46f);
+                lp.gravity = Gravity.END;
+            } else if (Ui.isWide(this)) {
+                lp.width = Math.min(screenW - Ui.dp(this, 48), Ui.dp(this, 460));
+                lp.gravity = Gravity.END | Gravity.TOP;
+            } else {
+                lp.width = (int) (screenW * 0.92f);
+                lp.gravity = Gravity.END | Gravity.TOP;
+            }
             lp.height = ViewGroup.LayoutParams.MATCH_PARENT;
-            lp.gravity = land ? Gravity.END : (Gravity.END | Gravity.TOP);
             panelCard.setTranslationX(lp.width);
             panelCard.setTranslationY(0f);
         } else {
-            lp.width = ViewGroup.LayoutParams.MATCH_PARENT;
+            lp.width = Ui.isWide(this) ? sheetWidthPx() : ViewGroup.LayoutParams.MATCH_PARENT;
             lp.height = (int) (screenH * 0.72f);
-            lp.gravity = Gravity.BOTTOM;
+            lp.gravity = Ui.isWide(this) ? (Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL)
+                    : Gravity.BOTTOM;
             panelCard.setTranslationX(0f);
             panelCard.setTranslationY(lp.height);
         }
@@ -3480,10 +3610,10 @@ public class PlayerActivity extends Activity {
         downloadCard.setBackground(Ui.round(Ui.darkGlass ? 0xFF1B1B1D : 0xFFFFFFFF,
                 Ui.dp(this, 16)));
         downloadCard.setClickable(true);
+        int dlH = (int) (getResources().getDisplayMetrics().heightPixels * 0.82f);
+        if (Ui.isWide(this)) dlH = Math.min(dlH, Ui.dp(this, 580));
         FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                (int) (getResources().getDisplayMetrics().heightPixels * 0.82f));
-        clp.gravity = Gravity.BOTTOM;
+                sheetWidthPx(), dlH, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
         downloadLayer.addView(downloadCard, clp);
 
         LinearLayout box = Ui.col(this);
@@ -3604,10 +3734,13 @@ public class PlayerActivity extends Activity {
         downloadGrid.removeAllViews();
         int[] b = rangeBound();
         int start = b[0], end = b[1];
-        int col = 6;
         int gap = Ui.dp(this, 8);
         int pad = Ui.dp(this, 28);
-        int cellW = (getResources().getDisplayMetrics().widthPixels - pad - gap * (col - 1)) / col;
+        int avail = sheetContentWidthPx();
+        // 手机 / 外屏 6 列；展开态限宽弹层按 ~58dp 一格自动增列
+        int col = Math.max(6, Math.min(9,
+                (int) Math.floor(avail / (float) Ui.dp(this, 58))));
+        int cellW = Math.max(1, (avail - pad - gap * (col - 1)) / col);
         LinearLayout row = null;
         for (int n = start; n <= end; n++) {
             if ((n - start) % col == 0) {
@@ -3834,8 +3967,8 @@ public class PlayerActivity extends Activity {
         choiceCard.setBackground(Ui.round(Ui.darkGlass ? 0xFF1B1B1D : 0xFFFFFFFF, Ui.dp(this, 16)));
         choiceCard.setClickable(true);
         FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        clp.gravity = Gravity.BOTTOM;
+                sheetWidthPx(), ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
         choiceLayer.addView(choiceCard, clp);
 
         LinearLayout box = Ui.col(this);
@@ -4144,12 +4277,16 @@ public class PlayerActivity extends Activity {
         card.setPadding(Ui.dp(this, 20), Ui.dp(this, 14),
                 Ui.dp(this, 20), Ui.dp(this, 18));
         card.setClickable(true);
+        boolean wideCard = Ui.isWide(this);
         FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
+                wideCard ? Math.min(getResources().getDisplayMetrics().widthPixels
+                        - Ui.dp(this, 44), Ui.dp(this, 460))
+                        : ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         clp.gravity = Gravity.CENTER;
-        clp.leftMargin = Ui.dp(this, 22);
-        clp.rightMargin = Ui.dp(this, 22);
+        int castSide = wideCard ? 0 : Ui.dp(this, 22);
+        clp.leftMargin = castSide;
+        clp.rightMargin = castSide;
         castRemote.addView(card, clp);
 
         LinearLayout head = Ui.row(this);
@@ -4425,7 +4562,7 @@ public class PlayerActivity extends Activity {
         hideMore();
         showChoiceSheet("画幅设置", DISPLAY_MODES, displayMode, index -> {
             displayMode = index;
-            applyVideoAspect();
+            syncWideLayout();
             flashTip("画幅 " + DISPLAY_MODES[displayMode], 900);
         });
     }

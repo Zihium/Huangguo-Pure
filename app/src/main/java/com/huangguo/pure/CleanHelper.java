@@ -480,7 +480,7 @@ public final class CleanHelper {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(
-                Ui.dp(c, 320), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
+                Ui.dialogWidthPx(c, 320, 420), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
         overlay.addView(cardWrap, clp);
         overlayRef[0] = overlay;
         act.getWindow().getDecorView().post(() -> {

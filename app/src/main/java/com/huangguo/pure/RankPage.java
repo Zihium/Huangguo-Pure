@@ -52,6 +52,8 @@ public class RankPage extends FrameLayout implements PullRefresh.Refreshable {
         LinearLayout root = Ui.col(c);
         addView(root, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        // 展开态 / 平板：顶栏、榜单头、Tab、列表统一收进 640dp 居中列，折回外屏铺满
+        Ui.applyReadableWidth(root, 640);
 
         root.addView(Chrome.titleBar(c, "排行榜", "每日更新"));
 
@@ -272,7 +274,10 @@ public class RankPage extends FrameLayout implements PullRefresh.Refreshable {
         public H onCreateViewHolder(@NonNull ViewGroup parent, int viewType) {
             Context c = parent.getContext();
             LinearLayout row = Ui.row(c);
-            row.setPadding(Ui.dp(c, 16), Ui.dp(c, 7), Ui.dp(c, 16), Ui.dp(c, 7));
+            // 行必须占满列表宽度：否则 wrap_content 时热度列停在中间，右侧留一大块空白
+            row.setLayoutParams(new RecyclerView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            row.setPadding(Ui.dp(c, 18), Ui.dp(c, 7), Ui.dp(c, 18), Ui.dp(c, 7));
 
             TextView rank = Ui.bold(c, "", 15f, Ui.C_AMBER);
             rank.setGravity(Gravity.CENTER);

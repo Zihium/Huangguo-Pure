@@ -45,11 +45,13 @@ public final class AuthDialog {
         card.setBackground(new GlassDrawable(Ui.dp(ctx, 22)));
         card.setPadding(Ui.dp(ctx, 18), Ui.dp(ctx, 16), Ui.dp(ctx, 18), Ui.dp(ctx, 18));
 
+        boolean wide = Ui.isWide(ctx);
         FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER);
-        clp.leftMargin = Ui.dp(ctx, 22);
-        clp.rightMargin = Ui.dp(ctx, 22);
+                wide ? Ui.dp(ctx, 420) : ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
+        int side = wide ? 0 : Ui.dp(ctx, 22);
+        clp.leftMargin = side;
+        clp.rightMargin = side;
         root.addView(card, clp);
 
         LinearLayout head = Ui.row(ctx);

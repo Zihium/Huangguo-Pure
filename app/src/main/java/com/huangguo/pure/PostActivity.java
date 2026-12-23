@@ -99,6 +99,7 @@ public class PostActivity extends AppCompatActivity {
 
         LinearLayout body = Ui.col(this);
         body.setPadding(Ui.dp(this, 16), 0, Ui.dp(this, 16), Ui.dp(this, 28));
+        Ui.applyReadableWidth(body, 680);
         sv.addView(body, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 

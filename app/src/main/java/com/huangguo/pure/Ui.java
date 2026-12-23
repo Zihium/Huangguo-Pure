@@ -96,6 +96,64 @@ public final class Ui {
                 c.getResources().getDisplayMetrics()));
     }
 
+    /** 折叠屏展开 / 平板：当前窗口宽度达到 600dp（外屏 343dp 仍走手机布局） */
+    public static boolean isWide(Context c) {
+        return c.getResources().getConfiguration().screenWidthDp >= 600;
+    }
+
+    /**
+     * 大屏设备：最小宽度也达到 600dp。
+     * 展开态折叠屏 / 平板为 true，手机与折叠外屏为 false，适合双栏与宽弹窗。
+     */
+    public static boolean isLarge(Context c) {
+        return c.getResources().getConfiguration().smallestScreenWidthDp >= 600;
+    }
+
+    /** 宽屏时内容区最大 maxDp，多余宽度平分到左右两侧后的单侧留白（px） */
+    public static int sideGutter(Context c, int widthPx, int maxDp) {
+        if (widthPx <= 0) return 0;
+        float density = c.getResources().getDisplayMetrics().density;
+        int extra = Math.round(widthPx / density) - maxDp;
+        if (extra <= 0) return 0;
+        return Math.round(extra * density / 2f);
+    }
+
+    /**
+     * 给列表 / 表单容器挂一个「最大可读宽度」：宽屏时自动把多余宽度变成左右留白，
+     * 折回外屏时留白自动归零。以首次设置的内边距为基准，不破坏原有 padding。
+     */
+    public static void applyReadableWidth(final View v, final int maxDp) {
+        final int baseL = v.getPaddingLeft();
+        final int baseR = v.getPaddingRight();
+        v.addOnLayoutChangeListener((view, l, t, r, b, ol, ot, or, ob) -> {
+            if (r - l <= 0) return;
+            int g = sideGutter(view.getContext(), r - l, maxDp);
+            int wantL = baseL + g;
+            int wantR = baseR + g;
+            if (view.getPaddingLeft() != wantL || view.getPaddingRight() != wantR) {
+                view.setPadding(wantL, view.getPaddingTop(), wantR, view.getPaddingBottom());
+                // 布局回调里 setPadding 触发的 requestLayout 可能被当前遍历吞掉，
+                // 只生效内边距不重排子 View（表现为内容被裁切而不是居中缩进），
+                // 下一帧补一次 requestLayout 让子 View 按新内边距重新排位
+                view.post(view::requestLayout);
+            }
+        });
+    }
+
+    /** 弹窗 / 底部弹层在宽屏下的卡片宽度：外屏保持原宽，展开态限宽居中 */
+    public static int sheetWidthPx(Context c, int phoneMaxDp) {
+        int screen = c.getResources().getDisplayMetrics().widthPixels;
+        if (!isWide(c)) return screen;
+        return Math.min(screen - dp(c, 48), dp(c, phoneMaxDp));
+    }
+
+    /** 居中弹窗宽度：手机按 phoneDp，展开态按 wideDp，且始终给屏幕两边留安全距离 */
+    public static int dialogWidthPx(Context c, int phoneDp, int wideDp) {
+        int screen = c.getResources().getDisplayMetrics().widthPixels;
+        int want = dp(c, isWide(c) ? wideDp : phoneDp);
+        return Math.min(screen - dp(c, 32), want);
+    }
+
     public static TextView text(Context c, String s, float sp, int color) {
         TextView t = new TextView(c);
         t.setText(s);

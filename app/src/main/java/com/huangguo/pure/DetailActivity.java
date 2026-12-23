@@ -53,6 +53,9 @@ public class DetailActivity extends AppCompatActivity {
 
     private long videoId;
     private Models.Detail detail;
+    /** 折叠屏展开 / 大屏：左右双栏（左：封面评分简介，右：选集评论） */
+    private boolean wideLayout;
+    private int lastEpGridW = -1;
     private int selectedEp = 1;
     /** 用户手动点过某一集：此时不再自动续播上次的进度 */
     private boolean epPicked = false;
@@ -77,6 +80,7 @@ public class DetailActivity extends AppCompatActivity {
     @Override
     protected void onCreate(android.os.Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        wideLayout = Ui.isLarge(this);
         videoId = getIntent().getLongExtra(EXTRA_ID, 0);
         int wantEp = getIntent().getIntExtra(EXTRA_EP, 0);
         selectedEp = Math.max(1, wantEp);
@@ -87,6 +91,12 @@ public class DetailActivity extends AppCompatActivity {
                 resumeMs = Math.max(0L, last.positionMs);
                 if (wantEp <= 0 && last.ep > 0) selectedEp = last.ep;
             }
+        }
+        // 折叠 / 展开重建时保留当前手动选集与进度状态
+        if (savedInstanceState != null) {
+            selectedEp = Math.max(1, savedInstanceState.getInt("hg.dep", selectedEp));
+            epPicked = savedInstanceState.getBoolean("hg.depPicked", epPicked);
+            resumeMs = savedInstanceState.getLong("hg.dresume", resumeMs);
         }
 
         FrameLayout root = new FrameLayout(this);
@@ -105,6 +115,21 @@ public class DetailActivity extends AppCompatActivity {
 
         buildTopBar(root, content);
         buildBottomBar(root, sv);
+
+        // 折叠屏横过来时内屏挖孔在侧边：正文与底部播放栏让开 cutout / 手势条
+        androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(root, (v, wi) -> {
+            androidx.core.graphics.Insets cut = wi.getInsets(
+                    androidx.core.view.WindowInsetsCompat.Type.displayCutout());
+            androidx.core.graphics.Insets bars = wi.getInsets(
+                    androidx.core.view.WindowInsetsCompat.Type.systemBars());
+            content.setPadding(cut.left, content.getPaddingTop(), cut.right,
+                    content.getPaddingBottom());
+            if (bottomBar != null) {
+                bottomBar.setPadding(Ui.dp(this, 14) + cut.left, Ui.dp(this, 10),
+                        Ui.dp(this, 14) + cut.right, Ui.dp(this, 16) + bars.bottom);
+            }
+            return wi;
+        });
 
         if (videoId <= 0) {
             content.addView(Ui.text(this, "缺少剧集参数", 13f, Ui.C_SUB));
@@ -143,8 +168,11 @@ public class DetailActivity extends AppCompatActivity {
         bottomBar = Ui.col(this);
         bottomBar.setPadding(Ui.dp(this, 14), Ui.dp(this, 10), Ui.dp(this, 14), Ui.dp(this, 16));
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM);
+                wideLayout ? Math.min(getResources().getDisplayMetrics().widthPixels
+                        - Ui.dp(this, 32), Ui.dp(this, 640))
+                        : ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
 
         LinearLayout bar = Ui.row(this);
 
@@ -370,14 +398,42 @@ public class DetailActivity extends AppCompatActivity {
         Store.get(this).touchHistory(v.id, v.title, v.cover,
                 v.epCount > 0 ? v.epCount : detail.episodes.size());
 
+        // 折叠屏展开 / 大屏双栏：左栏封面 + 评分 + 简介，右栏选集 + 评论
+        LinearLayout leftPane = content;
+        LinearLayout rightPane = content;
+        if (wideLayout) {
+            LinearLayout cols = Ui.row(this);
+            cols.setGravity(Gravity.TOP);
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            clp.leftMargin = Ui.dp(this, 10);
+            clp.rightMargin = Ui.dp(this, 10);
+            content.addView(cols, clp);
+
+            leftPane = Ui.col(this);
+            LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT);
+            llp.weight = 1f;
+            llp.rightMargin = Ui.dp(this, 8);
+            cols.addView(leftPane, llp);
+
+            rightPane = Ui.col(this);
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rlp.weight = 1f;
+            rlp.leftMargin = Ui.dp(this, 8);
+            cols.addView(rightPane, rlp);
+        }
+
         FrameLayout hero = new FrameLayout(this);
         hero.setClipToOutline(true);
         hero.setBackground(new GlassDrawable(Ui.dp(this, 20)));
         LinearLayout.LayoutParams hp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 236));
-        hp.leftMargin = Ui.dp(this, 14);
-        hp.rightMargin = Ui.dp(this, 14);
-        content.addView(hero, hp);
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, wideLayout ? 210 : 236));
+        int hMargin = Ui.dp(this, wideLayout ? 4 : 14);
+        hp.leftMargin = hMargin;
+        hp.rightMargin = hMargin;
+        leftPane.addView(hero, hp);
 
         AspectImageView cover = new AspectImageView(this);
         cover.setRatio(0.75f);
@@ -429,12 +485,13 @@ public class DetailActivity extends AppCompatActivity {
         info.addView(metaTv, mp);
 
         // 封面下的大评分块：左分数 + 右 5 星（可拖动）
-        buildRatingBlock(content);
+        buildRatingBlock(leftPane);
 
         if (v.desc != null && !v.desc.isEmpty()) {
             LinearLayout sec = Ui.col(this);
-            sec.setPadding(Ui.dp(this, 16), Ui.dp(this, 16), Ui.dp(this, 16), 0);
-            content.addView(sec);
+            int dPad = Ui.dp(this, wideLayout ? 8 : 16);
+            sec.setPadding(dPad, Ui.dp(this, 16), dPad, 0);
+            leftPane.addView(sec);
             sec.addView(Ui.bold(this, "剧情简介", 13.5f, Ui.C_TEXT));
 
             final TextView desc = Ui.text(this, v.desc, 12.5f, Ui.weakText());
@@ -463,8 +520,9 @@ public class DetailActivity extends AppCompatActivity {
         }
 
         LinearLayout epSec = Ui.col(this);
-        epSec.setPadding(Ui.dp(this, 16), Ui.dp(this, 18), Ui.dp(this, 16), Ui.dp(this, 8));
-        content.addView(epSec);
+        int ePad = Ui.dp(this, wideLayout ? 8 : 16);
+        epSec.setPadding(ePad, Ui.dp(this, 18), ePad, Ui.dp(this, 8));
+        rightPane.addView(epSec);
 
         // 标题行：左「选集 · 全 N 集」，右侧是下载模式的操作条（全选 / 取消 / 确定下载）
         LinearLayout titleRow = Ui.row(this);
@@ -482,6 +540,16 @@ public class DetailActivity extends AppCompatActivity {
         epGrid = new GridLayout(this);
         epGrid.setColumnCount(5);
         epGrid.setOnTouchListener((view, ev) -> onGridTouch(ev));
+        // 容器宽度变化（折叠 / 展开 / 双栏宽度变化）时重算每行列数与格子宽度
+        epGrid.addOnLayoutChangeListener((vv, l, t, r, b, ol, ot, or, ob) -> {
+            int w = r - l;
+            if (w > 0 && w != lastEpGridW) {
+                lastEpGridW = w;
+                // 不能在 onLayout 过程中直接 removeAllViews/addView：新挂上的子 View 会被跳过一次测量，
+                // 全部停在 0x0（外屏单栏实测选集空白）。post 到下一帧重建，让 GridLayout 正常测量。
+                epGrid.post(this::renderEpisodes);
+            }
+        });
         LinearLayout.LayoutParams gp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         gp.topMargin = Ui.dp(this, 10);
@@ -489,7 +557,7 @@ public class DetailActivity extends AppCompatActivity {
         renderEpisodes();
         paintEpActions();
 
-        renderComments(content);
+        renderComments(rightPane);
     }
 
     private String epTitleText() {
@@ -507,8 +575,8 @@ public class DetailActivity extends AppCompatActivity {
         LinearLayout row = Ui.row(this);
         LinearLayout.LayoutParams rlp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        rlp.leftMargin = Ui.dp(this, 18);
-        rlp.rightMargin = Ui.dp(this, 16);
+        rlp.leftMargin = Ui.dp(this, wideLayout ? 10 : 18);
+        rlp.rightMargin = Ui.dp(this, wideLayout ? 8 : 16);
         rlp.topMargin = Ui.dp(this, 14);
         content.addView(row, rlp);
 
@@ -810,7 +878,8 @@ public class DetailActivity extends AppCompatActivity {
     /** 评论区按「影片 + 集数」隔离，切集就整块换数据源 */
     private void renderComments(LinearLayout content) {
         LinearLayout sec = Ui.col(this);
-        sec.setPadding(Ui.dp(this, 16), Ui.dp(this, 14), Ui.dp(this, 16), Ui.dp(this, 110));
+        int cPad = Ui.dp(this, wideLayout ? 8 : 16);
+        sec.setPadding(cPad, Ui.dp(this, 14), cPad, Ui.dp(this, 110));
         content.addView(sec);
 
         commentBox = new CommentBox(this, commentTitle(), new CommentBox.Source() {
@@ -869,10 +938,19 @@ public class DetailActivity extends AppCompatActivity {
 
     private void renderEpisodes() {
         epGrid.removeAllViews();
-        int col = 5;
         int gap = Ui.dp(this, 8);
-        int screen = getResources().getDisplayMetrics().widthPixels;
-        int cellW = (screen - Ui.dp(this, 32) - gap * (col - 1)) / col;
+        int avail = epGrid.getWidth();
+        if (avail <= 0) {
+            int sw = getResources().getDisplayMetrics().widthPixels;
+            avail = wideLayout
+                    ? Math.max(Ui.dp(this, 180), sw / 2 - Ui.dp(this, 46))
+                    : sw - Ui.dp(this, 32);
+        }
+        // 每格至少约 58dp：折叠屏右栏 / 手机保持 5 列，更宽的容器自动增列
+        int col = Math.max(5, Math.min(8,
+                (int) Math.floor(avail / (float) Ui.dp(this, 58))));
+        int cellW = Math.max(1, (avail - gap * (col - 1)) / col);
+        epGrid.setColumnCount(col);
 
         for (int i = 0; i < detail.episodes.size(); i++) {
             final int epNum = detail.episodes.get(i).ep;
@@ -1058,12 +1136,25 @@ public class DetailActivity extends AppCompatActivity {
 
     /** 跟随系统模式下系统切深浅色：原地重建本页，不回主界面 */
     @Override
+    protected void onSaveInstanceState(android.os.Bundle out) {
+        super.onSaveInstanceState(out);
+        out.putInt("hg.dep", selectedEp);
+        out.putBoolean("hg.depPicked", epPicked);
+        out.putLong("hg.dresume", resumeMs);
+    }
+
+    @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
         // 实际明暗与当前调色板不一致就整页重载（手动切主题 / 跟随系统都走这里）；
         // 单纯旋屏时两者相同，什么都不做。播放器不参与，正在播的视频不重建
         if (Theme.isDark(this) != Ui.darkGlass) {
             Ui.retheme(this);
+            return;
+        }
+        // 折叠 / 展开改变了「是否大屏」：单栏 ↔ 双栏需要重新排版，重建并保留选集状态
+        if (wideLayout != (newConfig.smallestScreenWidthDp >= 600)) {
+            recreate();
         }
     }
 
