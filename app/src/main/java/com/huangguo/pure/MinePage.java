@@ -40,7 +40,7 @@ public class MinePage extends FrameLayout implements PullRefresh.Refreshable {
         LinearLayout body = Ui.col(c);
         root.addView(body, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-        Ui.applyReadableWidth(body, 640);
+        Ui.applyReadableWidth(body, Ui.W_PAGE);
 
         accountRow = buildAccount(c);
         LinearLayout.LayoutParams alp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,

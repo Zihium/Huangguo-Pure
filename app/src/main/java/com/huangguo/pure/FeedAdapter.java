@@ -36,6 +36,7 @@ public class FeedAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
         public List<Models.Video> banners = new ArrayList<>();
         /** section 右侧「查看全部」回调；null 不显示按钮 */
         public Runnable more;
+        public String moreLabel = "";
 
         public static Row section(String t) {
             return section(t, null);
@@ -46,6 +47,12 @@ public class FeedAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
             r.type = T_SECTION;
             r.text = t;
             r.more = more;
+            return r;
+        }
+
+        public static Row section(String t, String moreLabel, Runnable more) {
+            Row r = section(t, more);
+            r.moreLabel = moreLabel == null ? "" : moreLabel;
             return r;
         }
 
@@ -186,6 +193,7 @@ public class FeedAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
             SectionHolder sh = (SectionHolder) holder;
             sh.title.setText(row.text);
             if (row.more != null) {
+                sh.moreBtn.setText(row.moreLabel.isEmpty() ? "查看全部" : row.moreLabel);
                 sh.moreBtn.setVisibility(View.VISIBLE);
                 sh.moreBtn.setOnClickListener(v -> row.more.run());
             } else {
@@ -197,7 +205,31 @@ public class FeedAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
         } else if (holder instanceof BannerHolder) {
             ((BannerHolder) holder).bind(row.banners, open);
         } else if (holder instanceof VideoHolder) {
-            ((VideoHolder) holder).card.bind(row.video);
+            final PosterCard card = ((VideoHolder) holder).card;
+            card.bind(row.video);
+            final Models.Video v = row.video;
+            card.setOnLongClickListener(anchor -> {
+                if (v == null) return true;
+                final Context c = anchor.getContext();
+                List<GlassMenu.Item> menu = new ArrayList<>();
+                List<String> tags = Taste.tagsOf(v);
+                int n = Math.min(4, tags.size());
+                for (int i = 0; i < n; i++) {
+                    final String tag = tags.get(i);
+                    menu.add(new GlassMenu.Item("⊘", "少推「" + tag + "」标签", () -> {
+                        Taste.dislikeTag(c, tag);
+                        android.widget.Toast.makeText(c, "已减少「" + tag + "」标签的推荐",
+                                android.widget.Toast.LENGTH_SHORT).show();
+                    }));
+                }
+                menu.add(new GlassMenu.Item("✕", "整部都不感兴趣", () -> {
+                    Taste.dislike(c, v);
+                    android.widget.Toast.makeText(c, "已减少「" + (tags.isEmpty() ? "此类" : tags.get(0)) + "」相关推荐",
+                            android.widget.Toast.LENGTH_SHORT).show();
+                }));
+                GlassMenu.show(anchor, menu);
+                return true;
+            });
         }
     }
 

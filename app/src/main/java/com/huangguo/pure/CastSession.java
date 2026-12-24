@@ -67,6 +67,11 @@ public final class CastSession {
 
     /** 开始投屏：推地址 → 播 → 启动轮询。切集复用时保留当前音量，不重置回 35 */
     public static void start(final Dlna.Device dev, final String url, final String name) {
+        start(dev, url, name, "application/vnd.apple.mpegurl");
+    }
+
+    public static void start(final Dlna.Device dev, final String url, final String name,
+                             final String mime) {
         final int keepVol = lastVol;
         device = dev;
         title = name == null ? "" : name;
@@ -78,7 +83,7 @@ public final class CastSession {
         startPolling();
         new Thread(() -> {
             try {
-                boolean ok = Dlna.setUri(dev, url, title);
+                boolean ok = Dlna.setUri(dev, url, title, mime);
                 Thread.sleep(400);
                 if (!ok) {
                     fail("电视不接受这个地址");
@@ -164,6 +169,7 @@ public final class CastSession {
 
     /** 停止投屏：给电视发 Stop 并清 URI，它一般会退回主页/待机 */
     public static synchronized void stop() {
+        LanCastServer.stopGlobal();
         final Dlna.Device dev = device;
         running = false;
         device = null;

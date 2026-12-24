@@ -44,9 +44,38 @@ public final class CleanHelper {
         }
     }
 
+    /**
+     * 缓存总账文字：离线缓存 X（N 部）· 临时缓存 Y。
+     * 会查 MediaStore 并遍历缓存目录，请在后台线程调用。
+     */
+    public static String usageSummary(Context c) {
+        if (c == null) return "";
+        long dlBytes = 0L;
+        java.util.Set<String> series = new java.util.HashSet<>();
+        try {
+            List<DlItem> items = queryDownloads(c);
+            for (DlItem it : items) {
+                if (it == null) continue;
+                dlBytes += Math.max(0L, it.size);
+                if (it.series != null && !it.series.isEmpty()) series.add(it.series);
+            }
+        } catch (Exception ignored) {
+        }
+        long temp = dirSize(c.getCacheDir()) + dirSize(c.getCodeCacheDir());
+        return "离线缓存 " + Ui.fmtSize(dlBytes) + "（" + series.size() + " 部） · 临时缓存 " + Ui.fmtSize(temp);
+    }
+
+    private static long dirSize(File f) {
+        if (f == null || !f.exists()) return 0L;
+        if (f.isFile()) return f.length();
+        long s = 0L;
+        File[] ch = f.listFiles();
+        if (ch != null) for (File k : ch) s += dirSize(k);
+        return s;
+    }
+
     /** 清理缓存：弹确认框（提醒会清观看记录、不影响收藏），确认后清 cacheDir + 观看历史 */
-    public static void showClearCache(final Context c) {
-        LinearLayout box = dialogContent(c);
+    public static void showClearCache(final Context c) {        LinearLayout box = dialogContent(c);
         TextView title = Ui.bold(c, "清理缓存", 17f, Ui.C_TEXT);
         box.addView(title);
 
@@ -480,7 +509,7 @@ public final class CleanHelper {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(
-                Ui.dialogWidthPx(c, 320, 420), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
+                Ui.dialogWidthPx(c, Ui.W_DIALOG_MIN, Ui.W_DIALOG), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
         overlay.addView(cardWrap, clp);
         overlayRef[0] = overlay;
         act.getWindow().getDecorView().post(() -> {

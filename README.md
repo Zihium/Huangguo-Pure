@@ -29,7 +29,7 @@ Huangguo Pure 是一个第三方黄果短剧客户端。它把黄果的内容搬
 
 胶囊与栏体两端各留 4dp，放大时向两侧溢出同样的距离，不会出现一端贴边、另一端空一截。
 
-<p align="center"><img src="docs/screenshots/dock-light.gif" width="46%"></p>
+<p align="center"><img src="docs/screenshots/dock-light.jpg" width="46%"></p>
 
 拖动时胶囊跨过相邻图标，边框被折射进胶囊内部，色散沿边缘展开：
 
@@ -41,6 +41,8 @@ Huangguo Pure 是一个第三方黄果短剧客户端。它把黄果的内容搬
 ## 首页
 
 顶部是搜索框和分区标签，往下是瀑布流铺开的剧集卡片，每张带封面、评分和更新状态。往下滑会分页加载更多，切到别的标签再切回来，滚动位置还停在原处。
+
+长按卡片会弹出玻璃菜单：可以只对某一枚标签点「少推这个标签」（写入 `guess_dislike_tags` 并给该标签记负分，之后推荐流会剔掉带这个标签的剧），也可以选「整部都不感兴趣」。
 
 <p align="center"><img src="docs/screenshots/light-home.jpg" width="62%"></p>
 
@@ -66,7 +68,12 @@ Huangguo Pure 是一个第三方黄果短剧客户端。它把黄果的内容搬
 
 搜索页下半部分直接带上热播榜 TOP10，点条目进详情；点「去排行页」会收起搜索层并切到排行 tab。
 
-<p align="center"><img src="docs/screenshots/light-search.jpg" width="62%"></p>
+输入纯字母或数字时，优先在本地拼音索引（Room 表 `video_index`）里匹配：支持全拼与首字母。索引来自首页池、分页翻到的结果、收藏、观看历史和离线缓存；拼音由系统 ICU 音译（Android 10+）得到，取不到就自动退回「原标题包含」。本地没有命中再走服务端搜索。
+
+<p align="center">
+  <img src="docs/screenshots/light-search.jpg" width="42%">
+  <img src="docs/screenshots/light-search-local.jpg" width="42%">
+</p>
 
 ## 详情页
 
@@ -99,11 +106,14 @@ Huangguo Pure 是一个第三方黄果短剧客户端。它把黄果的内容搬
 | 长按 | 2.0x 加速，松手恢复 |
 | 长按 + 上滑 / 下滑 | 锁定倍速 / 恢复原速。锁定后只有下滑能解开，这段时间的滑动不会被当成换集 |
 | 上下滑 | 下一集 / 上一集，整页跟手，下一集的画面和 UI 一起跟进 |
+| 横屏左右边缘竖滑 | 左边缘 18% 区域上下滑调亮度（改窗口属性，不写系统设置），右边缘 18% 区域上下滑调音量，屏幕给出百分比提示 |
 | 长按画面中心 | 打开「更多」 |
 | 点竖屏标题、横屏剧名 | 详情面板从右滑入，左滑收回 |
 | 横屏右侧锁 | 锁定后只剩锁按钮，点屏幕只把它亮出来，三秒后自己藏回 |
 
-竖屏布局从上到下是返回、第 N 集、倍速、更多；画面居中；右侧竖排收藏、评论、点赞、分享；底部是剧名、热评行、进度条、选集条。横屏顶栏是返回、剧名加集数、分享、更多，中间一个锁按钮，底部一行点赞、评论、收藏，右端倍速与选集，最下面是全宽进度条。横屏的系统状态栏只在按钮显示时出现，隐藏 UI 时一起收走。
+竖屏布局从上到下是返回、第 N 集、倍速、更多；画面居中；右侧竖排收藏、评论、点赞、分享；底部是剧名、热评行、进度条、选集条。竖屏画面上的「⛶ 全屏观看」按钮，垂直中心与右侧「评论」按钮的图标中心对齐。横屏顶栏是返回、剧名加集数、分享、更多，中间一个锁按钮，底部一行点赞、评论、收藏，右端倍速与选集，最下面是全宽进度条。横屏的系统状态栏只在按钮显示时出现，隐藏 UI 时一起收走。
+
+播放出错时自动换线路重试：把出错线路降到线路列表末尾，最多连切 2 次，仍失败才弹出「播放出错，点击重试」。
 
 「更多」里有分享、倍速 0.75x – 3x、清屏播放、下载到本地、画幅设置、定时关闭、小窗播放、投屏。画幅和定时各自弹面板，选完立刻在「更多」里显示当前值。下载进独立面板，按 30 集一页铺宫格，标出已缓存集，可以全选和连续下载。投屏走应用内 DLNA，先弹设备列表并显示「正在搜索」，不跳系统投屏页。
 
@@ -114,8 +124,8 @@ Huangguo Pure 是一个第三方黄果短剧客户端。它把黄果的内容搬
 播放器「更多」里点「投屏」，会搜同一 Wi-Fi 下的电视和盒子，小米电视这类标准 DLNA 设备都能认出来。找到的设备列成清单，点一下就把当前这一集推到电视上放，手机本地播放器自动暂停，不会两边一起出声。
 
 <p align="center">
-  <img src="docs/screenshots/cast-list.png" width="42%">
-  <img src="docs/screenshots/cast-remote.png" width="42%">
+  <img src="docs/screenshots/cast-list.jpg" width="42%">
+  <img src="docs/screenshots/cast-remote.jpg" width="42%">
 </p>
 
 投出去之后手机就变成遥控器：
@@ -131,7 +141,7 @@ Huangguo Pure 是一个第三方黄果短剧客户端。它把黄果的内容搬
 
 播放器顶部一直挂着一条状态条，写着「投屏中 · 设备名 · 播放中」。电视关机或断网，它会变成「已断开」，点一下就能重连。
 
-<p align="center"><img src="docs/screenshots/cast-status.png" width="60%"></p>
+<p align="center"><img src="docs/screenshots/cast-status.jpg" width="60%"></p>
 
 弹窗底部有「刷新」重新搜设备，「查不到设备」会给出排查步骤：是不是同一个 Wi-Fi、电视有没有开投屏、电脑防火墙有没有放行端口。
 
@@ -162,11 +172,13 @@ Huangguo Pure 是一个第三方黄果短剧客户端。它把黄果的内容搬
 
 <p align="center">
   <img src="docs/screenshots/light-settings.jpg" width="42%">
-  <img src="docs/screenshots/light-about.jpg" width="42%">
+  <img src="docs/screenshots/light-settings-bottom.jpg" width="42%">
 </p>
 
+- 搜索设置项：顶部玻璃输入框，边输边过滤（行文字包含即命中，整卡无命中隐藏，分隔线收起；点 × 清空恢复全部）
 - 外观：跟随系统、浅色、深色，改动即时生效。切主题时先换调色板再重建当前页；播放器不参与，正在播的视频不重建
-- 缓存清理：分两级，先按剧名，点进去按集数，可以单集删也可以整剧删；标题下方显示当前缓存路径
+- 缓存清理：分两级，先按剧名，点进去按集数，可以单集删也可以整剧删；标题下方显示当前缓存路径；行副标题显示总账 `离线缓存 X（N 部） · 临时缓存 Y`
+- 本地备份与恢复：导出/导入 JSON（含收藏、观看历史、我的喜欢逐集、评分、搜索记录与偏好）；导入前自动把当前数据存成 `backup_pre_import.json`，卡片内「回滚到导入前」一键还原
 - 线路切换：从发布页拉全部可用线路，并发测速后按延迟排序（<300ms 高亮），点击即切
 - 检测更新：应用内直接下载 GitHub Release 的 APK 并调起安装，不跳浏览器
 - 更新日志：从仓库实时拉取
@@ -175,7 +187,7 @@ Huangguo Pure 是一个第三方黄果短剧客户端。它把黄果的内容搬
 
 深色不是简单反色。玻璃 tint、描边、文字、chip、进度条各自有一套取值；压在海报 scrim 上的标题与简介保持恒白；Dock 的容器色、指示器着色、图标基础色随主题切换。
 
-<p align="center"><img src="docs/screenshots/dock-dark.gif" width="46%"></p>
+<p align="center"><img src="docs/screenshots/dock-dark.jpg" width="46%"></p>
 
 <p align="center">
   <img src="docs/screenshots/dock-drag-dark-1.jpg" width="34%">
@@ -207,7 +219,7 @@ Huangguo Pure 是一个第三方黄果短剧客户端。它把黄果的内容搬
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/dark-about.jpg" width="42%">
+  <img src="docs/screenshots/dark-settings-bottom.jpg" width="42%">
 </p>
 
 ## 账户与云同步
@@ -218,7 +230,7 @@ Huangguo Pure 是一个第三方黄果短剧客户端。它把黄果的内容搬
 |---|---|
 | 收藏 | 本地记录立即生效，登录后双向合并；云端新增的条目落回本地 |
 | 观看历史 | 播放进度按集存，进「我的」时从云端刷新 |
-| 我的喜欢 | 按「剧 + 集」隔离，与站点 `itemKey(videoId, ep)` 对齐 |
+| 我的喜欢 | 按「剧 + 集」隔离（主键 `video:<vid>:<ep>`，与站点 `itemKey(videoId, ep)` 对齐）；默认仅本地保存，可在「设置 - 云同步」里的「云端喜欢同步」开关切换为云端保存 |
 | 评分 | 打分先写本地，再提交云端；进详情页先亮本地星，云端返回后覆盖 |
 
 鉴权用站点的 `?token=` 查询参数（`Bearer` 头一律 401）。登录接口 `POST /api/account/loginByPassword`，用户信息 `GET /api/account/me` 带回 counts 与 interactions。token 被服务端判失效时会清掉本地登录态并提示重新登录，不会一直转圈。

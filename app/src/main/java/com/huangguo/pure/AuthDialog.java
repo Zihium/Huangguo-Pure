@@ -47,7 +47,7 @@ public final class AuthDialog {
 
         boolean wide = Ui.isWide(ctx);
         FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(
-                wide ? Ui.dp(ctx, 420) : ViewGroup.LayoutParams.MATCH_PARENT,
+                wide ? Ui.dp(ctx, Ui.W_DIALOG) : ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
         int side = wide ? 0 : Ui.dp(ctx, 22);
         clp.leftMargin = side;

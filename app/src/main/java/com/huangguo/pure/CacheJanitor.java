@@ -57,6 +57,22 @@ public final class CacheJanitor {
             if (!n.startsWith("hg_dl_") && !n.startsWith("hg_out_")) continue;
             if (now - f.lastModified() > TMP_MAX_AGE) f.delete();
         }
+        // 分片断点缓存目录：48 小时没再写入才整体删除（中途取消的可恢复，长期遗留的不占空间）
+        for (File d : files) {
+            if (d.isDirectory() && d.getName().startsWith("hg_dl_job_")
+                    && now - d.lastModified() > 48L * 3600_000L) {
+                deleteTree(d);
+            }
+        }
+    }
+
+    private static void deleteTree(File f) {
+        if (f == null || !f.exists()) return;
+        if (f.isDirectory()) {
+            File[] ch = f.listFiles();
+            if (ch != null) for (File c : ch) deleteTree(c);
+        }
+        f.delete();
     }
 
     /** 播放副本按 LRU 收到上限 */

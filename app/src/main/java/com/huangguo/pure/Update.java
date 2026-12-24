@@ -63,6 +63,7 @@ public final class Update {
         public String notes = "";
         public String pageUrl = "";
         public String apkUrl = "";
+        public String apkDigest = "";
         public String date = "";
     }
 
@@ -289,6 +290,7 @@ public final class Update {
                 String u = a.optString("browser_download_url", "");
                 if (u.toLowerCase(Locale.ROOT).endsWith(".apk")) {
                     r.apkUrl = u;
+                    r.apkDigest = a.optString("digest", "");
                     break;
                 }
             }
@@ -392,6 +394,11 @@ public final class Update {
                     }
                 } finally {
                     resp.close();
+                }
+                if (HashCheck.expectedHex(r.apkDigest) != null
+                        && !HashCheck.matches(out, r.apkDigest)) {
+                    out.delete();
+                    throw new java.io.IOException("安装包完整性校验失败（SHA-256 不一致），已删除");
                 }
                 MAIN.post(() -> {
                     try {

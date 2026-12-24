@@ -166,6 +166,13 @@ public class PagedGrid extends FrameLayout {
                 pages = Math.max(1, data.pages);
                 firstLoaded = true;
                 adapter.addVideos(data.items);
+                // 见过的剧名顺手进本地拼音索引：之后输入首字母或全拼也能搜到
+                if (data.items != null && !data.items.isEmpty()) {
+                    try {
+                        Store.get(getContext()).rememberVideos(data.items);
+                    } catch (Exception ignored) {
+                    }
+                }
                 if (p == 1) status.setVisibility(adapter.getItemCount() == 0 ? VISIBLE : GONE);
                 if (adapter.getItemCount() == 0) status.setText("暂无内容");
                 if (p == 1 && data.items.isEmpty()) status.setText("暂无内容，稍后再试");

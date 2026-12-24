@@ -35,7 +35,7 @@ public final class GlassPanel {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(
-                Ui.dialogWidthPx(act, 320, 420), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
+                Ui.dialogWidthPx(act, Ui.W_DIALOG_MIN, Ui.W_DIALOG), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
         overlay.addView(card, clp);
 
         if (outsideDismiss) {

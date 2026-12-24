@@ -4,7 +4,11 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 /** 数据模型与 JSON 解析（字段对齐 huangguoai.com 接口原始结构） */
 public final class Models {
@@ -97,6 +101,8 @@ public final class Models {
         public final List<Long> likePostIds = new ArrayList<>();
         public final List<Long> favoritePostIds = new ArrayList<>();
         public final List<String> likeEpisodes = new ArrayList<>();
+        /** 云端按集喜欢明细：video_id -> 喜欢的集号集合（来自 like_video_episodes） */
+        public final Map<Long, Set<Integer>> likeEpisodeMap = new LinkedHashMap<>();
     }
 
     public static Me me(JSONObject data) {
@@ -120,12 +126,10 @@ public final class Models {
             readIds(it.optJSONArray("favorite_video_ids"), m.favoriteVideoIds);
             readIds(it.optJSONArray("like_post_ids"), m.likePostIds);
             readIds(it.optJSONArray("favorite_post_ids"), m.favoritePostIds);
-            JSONArray eps = it.optJSONArray("like_video_episodes");
-            if (eps != null) {
-                for (int i = 0; i < eps.length(); i++) {
-                    m.likeEpisodes.add(String.valueOf(eps.opt(i)));
-                }
-            }
+            parseLikeEpisodes(it.optJSONArray("like_video_episodes"), m);
+        }
+        if (m.likeEpisodeMap.isEmpty()) {
+            parseLikeEpisodes(data.optJSONArray("like_video_episodes"), m);
         }
         return m;
     }
@@ -135,6 +139,44 @@ public final class Models {
         for (int i = 0; i < arr.length(); i++) {
             long v = arr.optLong(i, 0);
             if (v > 0) out.add(v);
+        }
+    }
+
+    /** like_video_episodes 每项是 {"video_id":117,"ep":3} 对象，兼容字符串形式与 vid:ep */
+    private static void parseLikeEpisodes(JSONArray eps, Me m) {
+        if (eps == null) return;
+        for (int i = 0; i < eps.length(); i++) {
+            Object o = eps.opt(i);
+            long vid = 0;
+            int ep = 1;
+            try {
+                if (o instanceof JSONObject) {
+                    JSONObject jo = (JSONObject) o;
+                    vid = jo.optLong("video_id", 0);
+                    ep = jo.optInt("ep", 1);
+                } else if (o != null) {
+                    String s = String.valueOf(o).trim();
+                    if (s.startsWith("{")) {
+                        JSONObject jo = new JSONObject(s);
+                        vid = jo.optLong("video_id", 0);
+                        ep = jo.optInt("ep", 1);
+                    } else if (s.contains(":")) {
+                        String[] parts = s.split(":");
+                        vid = Long.parseLong(parts[0].trim());
+                        ep = Integer.parseInt(parts[parts.length - 1].trim());
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+            if (vid <= 0) continue;
+            ep = Math.max(1, ep);
+            m.likeEpisodes.add(vid + ":" + ep);
+            Set<Integer> set = m.likeEpisodeMap.get(vid);
+            if (set == null) {
+                set = new LinkedHashSet<>();
+                m.likeEpisodeMap.put(vid, set);
+            }
+            set.add(ep);
         }
     }
 

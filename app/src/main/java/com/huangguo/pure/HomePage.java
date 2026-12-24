@@ -19,6 +19,9 @@ public class HomePage extends FrameLayout implements PullRefresh.Refreshable {
     private final Runnable goCategory;
     /** 搜索框点击：打开搜索页 */
     private final Runnable goSearch;
+    private FeedAdapter.Row guessHeadRow;
+    private final List<FeedAdapter.Row> guessItemRows = new ArrayList<>();
+    private List<Models.Video> lastPool = new ArrayList<>();
 
     public HomePage(Context c, Runnable goCategory, Runnable goSearch) {
         super(c);
@@ -88,6 +91,13 @@ public class HomePage extends FrameLayout implements PullRefresh.Refreshable {
         Api.home(new Api.Cb<Models.Home>() {
             @Override
             public void ok(Models.Home home) {
+                try {
+                    List<Models.Video> known = new ArrayList<>(home.banners);
+                    known.addAll(home.featured);
+                    known.addAll(home.latest);
+                    Store.get(getContext()).rememberVideos(known);
+                } catch (Exception ignored) {
+                }
                 List<FeedAdapter.Row> head = new ArrayList<>();
                 if (!home.banners.isEmpty()) head.add(FeedAdapter.Row.banner(home.banners));
                 head.add(FeedAdapter.Row.section("热门标签"));
@@ -96,11 +106,37 @@ public class HomePage extends FrameLayout implements PullRefresh.Refreshable {
                     head.add(FeedAdapter.Row.section("精选推荐", goCategory));
                     for (Models.Video v : home.featured) head.add(FeedAdapter.Row.of(v));
                 }
+                lastPool = new ArrayList<>();
+                lastPool.addAll(home.featured);
+                lastPool.addAll(home.latest);
+                guessHeadRow = FeedAdapter.Row.section("猜你喜欢", "换一批", HomePage.this::swapGuessBatch);
+                head.add(guessHeadRow);
+                // 先用首页池子铺 12 部未看过的，后台再按口味画像换更准的一批
+                List<Models.Video> seed = new ArrayList<>(lastPool);
+                java.util.Collections.shuffle(seed);
+                List<Models.Video> init = new ArrayList<>();
+                Context c = HomePage.this.getContext();
+                for (Models.Video v : seed) {
+                    if (!Store.get(c).historyIds().contains(v.id)
+                            && !Taste.dislikedIds(c).contains(v.id)) init.add(v);
+                    if (init.size() >= 12) break;
+                }
+                List<Models.Video> cur = init;
+                guessItemRows.clear();
+                for (Models.Video v : cur) {
+                    FeedAdapter.Row rr = FeedAdapter.Row.of(v);
+                    head.add(rr);
+                    guessItemRows.add(rr);
+                }
                 if (!home.latest.isEmpty()) head.add(FeedAdapter.Row.section("最新上架", goCategory));
                 for (FeedAdapter.Row r : head) grid.adapter().addHead(r);
                 grid.adapter().addVideos(home.latest);
                 grid.hideStatus();
                 if (grid.adapter().getItemCount() == 0) grid.setStatus("暂无内容");
+                Context app = HomePage.this.getContext();
+                Taste.fetchBatch(app, lastPool, 12, list -> {
+                    if (!list.isEmpty()) applyGuessList(list);
+                });
                 if (done != null) done.done();
             }
 
@@ -111,5 +147,28 @@ public class HomePage extends FrameLayout implements PullRefresh.Refreshable {
                 if (done != null) done.done();
             }
         });
+    }
+
+    /** 「换一批」与下拉刷新：按本地口味重新拉一批并原位替换卡片行 */
+    private void swapGuessBatch() {
+        Context app = HomePage.this.getContext();
+        Taste.fetchBatch(app, lastPool, 12, this::applyGuessList);
+        android.widget.Toast.makeText(app, "已为你换一批推荐", android.widget.Toast.LENGTH_SHORT).show();
+    }
+
+    private void applyGuessList(List<Models.Video> vids) {
+        if (vids == null || vids.isEmpty() || guessHeadRow == null) return;
+        List<FeedAdapter.Row> rows = grid.adapter().rows();
+        rows.removeAll(guessItemRows);
+        guessItemRows.clear();
+        int idx = rows.indexOf(guessHeadRow);
+        if (idx < 0) return;
+        int pos = idx + 1;
+        for (Models.Video v : vids) {
+            FeedAdapter.Row r = FeedAdapter.Row.of(v);
+            rows.add(pos++, r);
+            guessItemRows.add(r);
+        }
+        grid.adapter().notifyDataSetChanged();
     }
 }

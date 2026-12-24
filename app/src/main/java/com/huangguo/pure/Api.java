@@ -235,6 +235,28 @@ public final class Api {
         }
     }
 
+    /**
+     * 当前线路刚播放失败时调用：把它挪到表尾并清空选中，下个请求自动走下一优先线路。
+     * 降权只在本次运行内有效（重启或下次测速重新排序），返回新的首选线路。
+     */
+    public static String rotateHost() {
+        synchronized (HOSTS) {
+            String cur = host;
+            if (cur == null && !HOSTS.isEmpty()) cur = HOSTS.get(0);
+            if (cur != null && HOSTS.size() > 1 && HOSTS.remove(cur)) HOSTS.add(cur);
+            host = null;
+            if (prefs != null) {
+                StringBuilder sb = new StringBuilder();
+                for (String h : HOSTS) {
+                    if (sb.length() > 0) sb.append(',');
+                    sb.append(h);
+                }
+                prefs.edit().putString("mirrors", sb.toString()).apply();
+            }
+            return HOSTS.isEmpty() ? null : HOSTS.get(0);
+        }
+    }
+
     /** 把发布页同步到的地址塞进线路表最前面，再补内置兜底 */
     /**
      * 线路表：内置线路排前面，上次抓到的镜像放后面兜底。
@@ -1112,6 +1134,17 @@ public final class Api {
             postAuth(path, new JSONObject(), cb);
         } else {
             deleteAuth(path, cb);
+        }
+    }
+
+    /** 批量把喜欢明细合并到账号：POST /api/users/me/likes/sync，body {"items":[{"video_id","ep"}]} */
+    public static void syncLikeItems(JSONArray items, final Cb<JSONObject> cb) {
+        try {
+            JSONObject body = new JSONObject();
+            body.put("items", items != null ? items : new JSONArray());
+            postAuth("/api/users/me/likes/sync", body, cb);
+        } catch (Exception e) {
+            fail(cb, e.getMessage() == null ? "同步喜欢失败" : e.getMessage());
         }
     }
 

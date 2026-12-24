@@ -30,6 +30,11 @@ public class SettingsActivity extends AppCompatActivity {
     }
 
     private TextView themeValue;
+    private LinearLayout settingsContent;
+    private LinearLayout settingsSearchBox;
+    private static final int REQ_EXPORT = 41;
+    private static final int REQ_IMPORT = 42;
+    private static final int REQ_NOTIFY = 43;
 
     @Override
     protected void onCreate(Bundle b) {
@@ -47,7 +52,7 @@ public class SettingsActivity extends AppCompatActivity {
         int screenW = getResources().getDisplayMetrics().widthPixels;
         FrameLayout column = new FrameLayout(this);
         FrameLayout.LayoutParams colLp = new FrameLayout.LayoutParams(
-                Math.min(screenW, Ui.dp(this, 640)), ViewGroup.LayoutParams.MATCH_PARENT,
+                Math.min(screenW, Ui.dp(this, Ui.W_PAGE)), ViewGroup.LayoutParams.MATCH_PARENT,
                 Gravity.TOP | Gravity.CENTER_HORIZONTAL);
         root.addView(column, colLp);
 
@@ -66,6 +71,10 @@ public class SettingsActivity extends AppCompatActivity {
         sv.addView(content);
 
         buildTopBar(column, barH);
+
+        settingsContent = content;
+        settingsSearchBox = buildSettingsSearchBox();
+        content.addView(settingsSearchBox, 0);
 
         LinearLayout card = Ui.col(this);
         card.setPadding(Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4));
@@ -86,6 +95,8 @@ public class SettingsActivity extends AppCompatActivity {
         card.addView(updateRow());
         card.addView(divider());
         card.addView(autoRow());
+
+        buildExtraSettings(content);
 
         LinearLayout card3 = Ui.col(this);
         card3.setPadding(Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4));
@@ -125,7 +136,7 @@ public class SettingsActivity extends AppCompatActivity {
         final Runnable fitColumn = () -> {
             int w = root.getWidth() - insetLR[0] - insetLR[1];
             if (w <= 0) return;
-            int want = Math.min(w, Ui.dp(this, 640));
+            int want = Math.min(w, Ui.dp(this, Ui.W_PAGE));
             FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) column.getLayoutParams();
             if (lp.width != want) {
                 lp.width = want;
@@ -228,6 +239,528 @@ public class SettingsActivity extends AppCompatActivity {
         }
     }
 
+    // ------------------------------------------------------------------ 新增分组设置
+
+    private void buildExtraSettings(LinearLayout content) {
+        // 1. 播放偏好
+        content.addView(sectionLabel("播放偏好"));
+        LinearLayout play = newCard(content);
+        play.addView(speedChoiceRow("▶", "默认倍速", "进入播放页默认使用的倍速",
+                AppPrefs.defSpeed(this) + "x",
+                new float[]{0.75f, 1f, 1.25f, 1.5f, 2f, 3f},
+                new String[]{"0.75x", "1x", "1.25x", "1.5x", "2x", "3x"}, true));
+        play.addView(divider());
+        play.addView(longSpeedRow());
+        play.addView(divider());
+        play.addView(intChoiceRow("»", "双击快进秒数", "双击画面左右两侧快进 / 快退的秒数",
+                AppPrefs.dblSeekSec(this) + " 秒",
+                new String[]{"3 秒", "5 秒", "10 秒", "15 秒", "30 秒"},
+                new int[]{3, 5, 10, 15, 30}, AppPrefs.dblSeekSec(this),
+                v -> AppPrefs.setDblSeekSec(this, v)));
+        play.addView(divider());
+        play.addView(intChoiceRow("▭", "默认画幅", "进入播放页默认画面比例",
+                aspectLabel(AppPrefs.defAspect(this)),
+                new String[]{"自适应", "铺满全屏", "16:9", "4:3"},
+                new int[]{0, 1, 2, 3}, AppPrefs.defAspect(this),
+                v -> AppPrefs.setDefAspect(this, v)));
+        play.addView(divider());
+        play.addView(switchRow("◱", "小窗自动进入", "播放中按 Home 或切后台自动进入画中画",
+                AppPrefs.autoPip(this), v -> AppPrefs.setAutoPip(this, v)));
+        if (FoldPosture.isFoldableDevice(this)) {
+            play.addView(divider());
+            play.addView(intChoiceRow("▤", "半折笔记本模式", "半折悬停时上屏画面、下屏选集与评论（仅折叠屏生效）",
+                    foldLabel(AppPrefs.foldMode(this)),
+                    new String[]{"自动（随铰链）", "强制开启", "已关闭"},
+                    new int[]{0, 1, 2}, AppPrefs.foldMode(this),
+                    new String[]{"自动", "强制开启", "已关闭"},
+                    v -> AppPrefs.setFoldMode(this, v)));
+        }
+
+        // 2. 解码模式
+        content.addView(sectionLabel("解码模式"));
+        LinearLayout dec = newCard(content);
+        dec.addView(intChoiceRow("▣", "解码模式", "推荐：硬解优先（省电清晰）；花屏/绿屏可试软件解码",
+                decodeLabel(AppPrefs.decodeMode(this)),
+                new String[]{"硬解优先（推荐）", "仅硬件解码", "软件解码（兼容模式）"},
+                new int[]{0, 1, 2}, AppPrefs.decodeMode(this),
+                new String[]{"硬解优先", "仅硬件解码", "软件解码"},
+                v -> AppPrefs.setDecodeMode(this, v)));
+        TextView decNote = Ui.text(this,
+                "硬解优先为推荐模式：优先走 GPU 硬解，失败时自动兜底软解。修改后重新进入播放页完全生效。",
+                10.5f, Ui.C_DIM);
+        decNote.setPadding(Ui.dp(this, 16), Ui.dp(this, 4), Ui.dp(this, 16), Ui.dp(this, 12));
+        dec.addView(decNote);
+
+        // 3. 下载
+        content.addView(sectionLabel("离线下载"));
+        LinearLayout dl = newCard(content);
+        dl.addView(switchRow("⇩", "仅 Wi-Fi 下载", "移动数据网络下暂停 HLS 离线下载，切回 Wi-Fi 自动继续",
+                AppPrefs.wifiOnlyDl(this), v -> AppPrefs.setWifiOnlyDl(this, v)));
+
+        // 4. 云同步（默认关闭，关闭时严格本地）
+        content.addView(sectionLabel("云同步（默认关闭，关闭时纯本地）"));
+        LinearLayout cloud = newCard(content);
+        final Switch favSw = switchView(AppPrefs.cloudFav(this));
+        cloud.addView(switchRowWith(favSw, "★", "云端收藏同步", "开启后自动推送与合并账号收藏（取消收藏同步删除）"));
+        favSw.setOnCheckedChangeListener((btn, on) -> {
+            if (on && !Auth.loggedIn()) {
+                favSw.setChecked(false);
+                Toast.makeText(this, "云端同步需先登录账号", Toast.LENGTH_SHORT).show();
+                AuthDialog.show(this, false, () -> {
+                    AppPrefs.setCloudFav(this, true);
+                    favSw.setChecked(true);
+                    Sync.schedulePush(this);
+                });
+                return;
+            }
+            AppPrefs.setCloudFav(this, on);
+            if (on) Sync.schedulePush(this);
+        });
+        cloud.addView(divider());
+        final Switch hisSw = switchView(AppPrefs.cloudHistory(this));
+        cloud.addView(switchRowWith(hisSw, "◷", "云端观看历史", "开启后播放进度自动上云；不开启则只存本地"));
+        hisSw.setOnCheckedChangeListener((btn, on) -> {
+            if (on && !Auth.loggedIn()) {
+                hisSw.setChecked(false);
+                Toast.makeText(this, "云端同步需先登录账号", Toast.LENGTH_SHORT).show();
+                AuthDialog.show(this, false, () -> {
+                    AppPrefs.setCloudHistory(this, true);
+                    hisSw.setChecked(true);
+                });
+                return;
+            }
+            AppPrefs.setCloudHistory(this, on);
+        });
+        cloud.addView(divider());
+        final Switch likeSw = switchView(AppPrefs.cloudLike(this));
+        cloud.addView(switchRowWith(likeSw, "♥", "云端喜欢同步", "开启后播放页点赞与账号喜欢同步；关闭时只保存在本地"));
+        likeSw.setOnCheckedChangeListener((btn, on) -> {
+            if (on && !Auth.loggedIn()) {
+                likeSw.setChecked(false);
+                Toast.makeText(this, "云端喜欢同步需先登录账号", Toast.LENGTH_SHORT).show();
+                AuthDialog.show(this, false, () -> {
+                    AppPrefs.setCloudLike(this, true);
+                    likeSw.setChecked(true);
+                    Sync.pushLocalLikes(this);
+                });
+                return;
+            }
+            AppPrefs.setCloudLike(this, on);
+            if (on) {
+                Sync.pushLocalLikes(this);
+                Toast.makeText(this, "已开启云端喜欢同步", Toast.LENGTH_SHORT).show();
+            }
+        });
+        cloud.addView(divider());
+        cloud.addView(aboutInfoRow("云", "从云端找回历史", "拉取云端观看记录合并到本地（进度只前进不回退）", "",
+                v -> restoreCloudHistory()));
+
+        // 5. 追更通知
+        content.addView(sectionLabel("追更提醒"));
+        LinearLayout fol = newCard(content);
+        final Switch folSw = switchView(AppPrefs.notifyFollow(this));
+        fol.addView(switchRowWith(folSw, "铃", "追更 / 完结主动通知", "每天 20 点左右自动检查收藏剧的更新与完结状态"));
+        folSw.setOnCheckedChangeListener((btn, on) -> {
+            AppPrefs.setNotifyFollow(this, on);
+            if (on) {
+                requestNotifyPermissionIfNeeded();
+                FollowNotifier.ensureChannel(this);
+                FollowNotifier.scheduleDaily(this);
+                Toast.makeText(this, "正在检查收藏更新…", Toast.LENGTH_SHORT).show();
+                FollowNotifier.checkNow(this, true,
+                        () -> runOnUiThread(() -> Toast.makeText(this, "追更检查完成", Toast.LENGTH_SHORT).show()));
+            } else {
+                FollowNotifier.cancelDaily(this);
+            }
+        });
+        fol.addView(divider());
+        fol.addView(aboutInfoRow("↻", "立即检查更新", "马上检查全部收藏剧是否有新集或完结", "",
+                v -> {
+                    Toast.makeText(this, "正在检查收藏更新…", Toast.LENGTH_SHORT).show();
+                    FollowNotifier.checkNow(this, true,
+                            () -> runOnUiThread(() -> Toast.makeText(this, "追更检查完成", Toast.LENGTH_SHORT).show()));
+                }));
+
+        // 6. 本地备份
+        content.addView(sectionLabel("本地备份与恢复"));
+        LinearLayout bak = newCard(content);
+        bak.addView(aboutInfoRow("⇪", "导出本地备份", "收藏、观看历史、我的喜欢、评分、搜索记录与偏好导出为 JSON", "",
+                v -> {
+                    try {
+                        Intent it = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                        it.addCategory(Intent.CATEGORY_OPENABLE);
+                        it.setType("application/json");
+                        it.putExtra(Intent.EXTRA_TITLE, Backup.suggestedFileName());
+                        startActivityForResult(it, REQ_EXPORT);
+                    } catch (Exception e) {
+                        Toast.makeText(this, "无法打开系统文件选择器", Toast.LENGTH_SHORT).show();
+                    }
+                }));
+        bak.addView(divider());
+        bak.addView(aboutInfoRow("⇩", "从备份恢复", "合并 JSON 备份到本地，不会删除现有数据或回退进度", "",
+                v -> {
+                    try {
+                        Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                        it.addCategory(Intent.CATEGORY_OPENABLE);
+                        it.setType("*/*");
+                        startActivityForResult(it, REQ_IMPORT);
+                    } catch (Exception e) {
+                        Toast.makeText(this, "无法打开系统文件选择器", Toast.LENGTH_SHORT).show();
+                    }
+                }));
+        bak.addView(divider());
+        bak.addView(aboutInfoRow("↩", "回滚到导入前", "每次导入前自动留一份本地备份，导坏了可一键回滚", "",
+                v -> {
+                    if (!Backup.hasRollback(this)) {
+                        Toast.makeText(this, "还没有导入前的自动备份", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    new Thread(() -> {
+                        try {
+                            String msg = Backup.restoreRollback(this);
+                            runOnUiThread(() -> Toast.makeText(this, "已回滚：" + msg,
+                                    Toast.LENGTH_LONG).show());
+                        } catch (Exception e) {
+                            runOnUiThread(() -> Toast.makeText(this, "回滚失败：" + e.getMessage(),
+                                    Toast.LENGTH_LONG).show());
+                        }
+                    }).start();
+                }));
+    }
+
+    private void requestNotifyPermissionIfNeeded() {
+        if (android.os.Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            try {
+                requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, REQ_NOTIFY);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private void restoreCloudHistory() {
+        if (!Auth.loggedIn()) {
+            AuthDialog.show(this, false, this::restoreCloudHistory);
+            return;
+        }
+        Toast.makeText(this, "正在从云端拉取历史…", Toast.LENGTH_SHORT).show();
+        Sync.restoreHistory(this, new Sync.CountCb() {
+            @Override
+            public void ok(int mergedCount) {
+                runOnUiThread(() -> Toast.makeText(SettingsActivity.this,
+                        "找回完成，合并了 " + mergedCount + " 条记录", Toast.LENGTH_LONG).show());
+            }
+
+            @Override
+            public void err(String msg) {
+                runOnUiThread(() -> Toast.makeText(SettingsActivity.this,
+                        "找回失败：" + msg, Toast.LENGTH_LONG).show());
+            }
+        });
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
+        final android.net.Uri uri = data.getData();
+        if (requestCode == REQ_EXPORT) {
+            Toast.makeText(this, "正在导出…", Toast.LENGTH_SHORT).show();
+            new Thread(() -> {
+                try {
+                    String json = Backup.exportJson(this);
+                    java.io.OutputStream out = getContentResolver().openOutputStream(uri, "wt");
+                    if (out == null) throw new Exception("无法写入所选位置");
+                    out.write(json.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    out.close();
+                    runOnUiThread(() -> Toast.makeText(this, "备份已导出", Toast.LENGTH_SHORT).show());
+                } catch (Exception e) {
+                    runOnUiThread(() -> Toast.makeText(this, "导出失败：" + e.getMessage(),
+                            Toast.LENGTH_LONG).show());
+                }
+            }).start();
+        } else if (requestCode == REQ_IMPORT) {
+            Toast.makeText(this, "正在恢复…", Toast.LENGTH_SHORT).show();
+            new Thread(() -> {
+                try {
+                    java.io.InputStream in = getContentResolver().openInputStream(uri);
+                    if (in == null) throw new Exception("无法读取所选文件");
+                    java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+                    in.close();
+                    String json = new String(bos.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+                    String msg = Backup.importJson(this, json);
+                    runOnUiThread(() -> Toast.makeText(this, msg, Toast.LENGTH_LONG).show());
+                } catch (Exception e) {
+                    runOnUiThread(() -> Toast.makeText(this, "恢复失败：" + e.getMessage(),
+                            Toast.LENGTH_LONG).show());
+                }
+            }).start();
+        }
+    }
+
+    // ------------------------------------------------------------------ 设置搜索
+
+    private LinearLayout buildSettingsSearchBox() {
+        final LinearLayout box = Ui.row(this);
+        box.setBackground(Ui.panelGlass(this, Ui.dp(this, 20)));
+        box.setPadding(Ui.dp(this, 14), 0, Ui.dp(this, 8), 0);
+
+        ImageView icon = new ImageView(this);
+        icon.setImageResource(R.drawable.ic_search);
+        icon.setColorFilter(Ui.C_SUB);
+        box.addView(icon, Ui.lp(Ui.dp(this, 17), Ui.dp(this, 17)));
+
+        final android.widget.EditText et = new android.widget.EditText(this);
+        et.setHint("搜索设置项");
+        et.setHintTextColor(Ui.darkGlass ? 0xFF7F8896 : 0xFF7A879B);
+        et.setTextColor(Ui.titleText());
+        et.setTextSize(13f);
+        et.setSingleLine(true);
+        et.setBackground(null);
+        et.setPadding(Ui.dp(this, 8), 0, Ui.dp(this, 8), 0);
+        et.setInputType(android.text.InputType.TYPE_CLASS_TEXT);
+        LinearLayout.LayoutParams ip = Ui.lp(0, ViewGroup.LayoutParams.MATCH_PARENT);
+        ip.weight = 1f;
+        ip.leftMargin = Ui.dp(this, 6);
+        box.addView(et, ip);
+
+        final TextView clear = Ui.text(this, "×", 16f, Ui.C_SUB);
+        clear.setGravity(Gravity.CENTER);
+        clear.setPadding(Ui.dp(this, 12), 0, Ui.dp(this, 10), 0);
+        clear.setVisibility(View.GONE);
+        clear.setClickable(true);
+        box.addView(clear, Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        clear.setOnClickListener(v -> et.setText(""));
+
+        et.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) {
+                String q = s == null ? "" : s.toString().trim().toLowerCase();
+                clear.setVisibility(q.isEmpty() ? View.GONE : View.VISIBLE);
+                applySettingsFilter(q);
+            }
+            @Override public void afterTextChanged(android.text.Editable s) { }
+        });
+
+        LinearLayout.LayoutParams lp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 44));
+        lp.leftMargin = Ui.dp(this, 16);
+        lp.rightMargin = Ui.dp(this, 16);
+        lp.topMargin = Ui.dp(this, 10);
+        box.setLayoutParams(lp);
+        return box;
+    }
+
+    /** 按关键词过滤设置项：命中行显示、整卡无命中隐藏，分隔线在搜索时收起 */
+    private void applySettingsFilter(String q) {
+        LinearLayout content = settingsContent;
+        if (content == null) return;
+        boolean filtering = q != null && !q.isEmpty();
+        for (int i = 0; i < content.getChildCount(); i++) {
+            View child = content.getChildAt(i);
+            if (child == settingsSearchBox) continue;
+            if (child instanceof LinearLayout) {
+                LinearLayout card = (LinearLayout) child;
+                int visibleRows = 0;
+                for (int j = 0; j < card.getChildCount(); j++) {
+                    View row = card.getChildAt(j);
+                    if (row.getClass() == View.class) {
+                        row.setVisibility(filtering ? View.GONE : View.VISIBLE);
+                        continue;
+                    }
+                    boolean hit = !filtering || rowText(row).contains(q);
+                    row.setVisibility(hit ? View.VISIBLE : View.GONE);
+                    if (hit) visibleRows++;
+                }
+                card.setVisibility((!filtering || visibleRows > 0) ? View.VISIBLE : View.GONE);
+            } else if (child instanceof TextView) {
+                boolean hit = !filtering
+                        || ((TextView) child).getText().toString().toLowerCase().contains(q);
+                child.setVisibility(hit ? View.VISIBLE : View.GONE);
+            } else {
+                child.setVisibility(filtering ? View.GONE : View.VISIBLE);
+            }
+        }
+    }
+
+    private static String rowText(View v) {
+        if (v instanceof TextView) {
+            CharSequence cs = ((TextView) v).getText();
+            return cs == null ? "" : cs.toString().toLowerCase();
+        }
+        if (v instanceof ViewGroup) {
+            StringBuilder sb = new StringBuilder();
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                sb.append(rowText(g.getChildAt(i))).append(' ');
+            }
+            return sb.toString();
+        }
+        return "";
+    }
+
+    private TextView sectionLabel(String text) {
+        TextView t = Ui.bold(this, text, 12f, Ui.C_AMBER);
+        LinearLayout.LayoutParams lp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.leftMargin = Ui.dp(this, 22);
+        lp.topMargin = Ui.dp(this, 20);
+        lp.bottomMargin = Ui.dp(this, 4);
+        t.setLayoutParams(lp);
+        return t;
+    }
+
+    private LinearLayout newCard(LinearLayout content) {
+        LinearLayout card = Ui.col(this);
+        card.setPadding(Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4));
+        card.setBackground(new GlassDrawable(Ui.dp(this, 20)));
+        LinearLayout.LayoutParams cp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        cp.leftMargin = Ui.dp(this, 16);
+        cp.rightMargin = Ui.dp(this, 16);
+        cp.topMargin = Ui.dp(this, 4);
+        content.addView(card, cp);
+        return card;
+    }
+
+    private String aspectLabel(int m) {
+        return m == 1 ? "铺满全屏" : m == 2 ? "16:9" : m == 3 ? "4:3" : "自适应";
+    }
+
+    private String foldLabel(int m) {
+        return m == 1 ? "强制开启" : m == 2 ? "已关闭" : "自动";
+    }
+
+    private String decodeLabel(int m) {
+        return m == 1 ? "仅硬件解码" : m == 2 ? "软件解码" : "硬解优先";
+    }
+
+    private LinearLayout speedChoiceRow(String glyph, String title, String sub,
+                                        String pillText, float[] vals, String[] labels,
+                                        boolean isDefSpeed) {
+        LinearLayout wrap = baseRow();
+        addGlyph(wrap, glyph);
+        texts(wrap, title, sub);
+        float curVal = isDefSpeed ? AppPrefs.defSpeed(this) : AppPrefs.longSpeed(this);
+        String initLabel = pillText;
+        for (int i = 0; i < vals.length; i++) {
+            if (Math.abs(vals[i] - curVal) < 0.001f) {
+                initLabel = labels[i];
+                break;
+            }
+        }
+        TextView pill = pill(initLabel);
+        wrap.addView(pill);
+        TextView arrow = Ui.text(this, "›", 15f, Ui.C_DIM);
+        LinearLayout.LayoutParams ap = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        ap.leftMargin = Ui.dp(this, 8);
+        wrap.addView(arrow, ap);
+        final float[] curHolder = {curVal};
+        wrap.setClickable(true);
+        wrap.setOnClickListener(v -> {
+            GlassMenu.Item[] items = new GlassMenu.Item[vals.length];
+            for (int i = 0; i < vals.length; i++) {
+                final int idx = i;
+                String g = Math.abs(vals[i] - curHolder[0]) < 0.001f ? "✓" : "";
+                items[i] = new GlassMenu.Item(g, labels[idx], () -> {
+                    if (isDefSpeed) AppPrefs.setDefSpeed(this, vals[idx]);
+                    else AppPrefs.setLongSpeed(this, vals[idx]);
+                    curHolder[0] = vals[idx];
+                    pill.setText(labels[idx]);
+                });
+            }
+            GlassMenu.show(pill, GlassMenu.items(items));
+        });
+        return wrap;
+    }
+
+    private LinearLayout longSpeedRow() {
+        return speedChoiceRow("»", "长按倍速", "长按画面加速播放时的倍速（原固定 2.0x）",
+                AppPrefs.longSpeed(this) + "x",
+                new float[]{1.5f, 2f, 2.5f, 3f},
+                new String[]{"1.5x", "2x", "2.5x", "3x"}, false);
+    }
+
+    private interface IntValPick {
+        void pick(int v);
+    }
+
+    private LinearLayout intChoiceRow(String glyph, String title, String sub, String pillText,
+                                      String[] labels, int[] vals, int cur, IntValPick pick) {
+        return intChoiceRow(glyph, title, sub, pillText, labels, vals, cur, null, pick);
+    }
+
+    private LinearLayout intChoiceRow(String glyph, String title, String sub, String pillText,
+                                      String[] labels, int[] vals, int cur,
+                                      String[] shortLabels, IntValPick pick) {
+        LinearLayout wrap = baseRow();
+        addGlyph(wrap, glyph);
+        texts(wrap, title, sub);
+        final String[] pillLabels = shortLabels != null ? shortLabels : labels;
+        TextView pill = pill(pillText);
+        wrap.addView(pill);
+        TextView arrow = Ui.text(this, "›", 15f, Ui.C_DIM);
+        LinearLayout.LayoutParams ap = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        ap.leftMargin = Ui.dp(this, 8);
+        wrap.addView(arrow, ap);
+        final int[] curHolder = {cur};
+        wrap.setClickable(true);
+        wrap.setOnClickListener(v -> {
+            GlassMenu.Item[] items = new GlassMenu.Item[labels.length];
+            for (int i = 0; i < labels.length; i++) {
+                final int idx = i;
+                // 用「✓」标出当前选中项，未选中行不画任何圆徽
+                items[i] = new GlassMenu.Item(vals[i] == curHolder[0] ? "✓" : "", labels[idx], () -> {
+                    pick.pick(vals[idx]);
+                    curHolder[0] = vals[idx];
+                    pill.setText(pillLabels[idx]);
+                });
+            }
+            GlassMenu.show(pill, GlassMenu.items(items));
+        });
+        return wrap;
+    }
+
+    private Switch switchView(boolean on) {
+        final Switch sw = new Switch(this);
+        sw.setChecked(on);
+        sw.setButtonTintList(null);
+        int[][] states = new int[][]{new int[]{android.R.attr.state_checked}, new int[]{}};
+        sw.setThumbTintList(new android.content.res.ColorStateList(
+                states, new int[]{Ui.C_AMBER, 0xFF9AA0AA}));
+        sw.setTrackTintList(new android.content.res.ColorStateList(
+                states, new int[]{0x88F5B942, 0x33FFFFFF}));
+        return sw;
+    }
+
+    private interface BoolPick {
+        void set(boolean on);
+    }
+
+    private LinearLayout switchRow(String glyph, String title, String sub, boolean on, BoolPick pick) {
+        LinearLayout wrap = baseRow();
+        addGlyph(wrap, glyph);
+        texts(wrap, title, sub);
+        Switch sw = switchView(on);
+        sw.setOnCheckedChangeListener((btn, checked) -> pick.set(checked));
+        wrap.addView(sw, Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return wrap;
+    }
+
+    private LinearLayout switchRowWith(Switch sw, String glyph, String title, String sub) {
+        LinearLayout wrap = baseRow();
+        addGlyph(wrap, glyph);
+        texts(wrap, title, sub);
+        wrap.addView(sw, Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return wrap;
+    }
+
     // ------------------------------------------------------------------ 行
 
     private View divider() {
@@ -271,6 +804,7 @@ public class SettingsActivity extends AppCompatActivity {
 
     private TextView pill(String text) {
         TextView v = Ui.bold(this, text, 11.5f, Ui.C_AMBER);
+        v.setSingleLine(true);
         v.setGravity(Gravity.CENTER);
         v.setPadding(Ui.dp(this, 12), Ui.dp(this, 6), Ui.dp(this, 12), Ui.dp(this, 6));
         v.setBackground(Ui.stroke(0x26F5B942, 0x4DF5B942, Ui.dp(this, 14), 1));
@@ -306,8 +840,22 @@ public class SettingsActivity extends AppCompatActivity {
     private LinearLayout cleanRow() {
         final LinearLayout wrap = baseRow();
         addGlyph(wrap, "⌫");
-        // 副标题直接给出缓存视频落盘位置，找文件不用猜
-        texts(wrap, "缓存清理", "缓存视频：" + MediaSave.downloadRootLabel());
+        // 副标题直接给出缓存总账（后台算），不必逐个点开才知道占了多少
+        LinearLayout txtCol = texts(wrap, "缓存清理", "正在统计缓存占用…");
+        final TextView sub = (TextView) txtCol.getChildAt(1);
+        new Thread(() -> {
+            final String sum;
+            try {
+                sum = CleanHelper.usageSummary(this);
+            } catch (Exception e) {
+                return;
+            }
+            runOnUiThread(() -> {
+                if (!isFinishing() && sub != null && sum != null && !sum.isEmpty()) {
+                    sub.setText(sum);
+                }
+            });
+        }).start();
         TextView arrow = Ui.text(this, "›", 15f, Ui.C_DIM);
         wrap.addView(arrow);
         wrap.setClickable(true);

@@ -19,8 +19,10 @@ import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -73,6 +75,9 @@ public class MineLibrary extends FrameLayout {
     private SwipeFrame swipeHost;
     private boolean selecting;
     private int lastToggled = -1;
+    private final Map<Long, Set<Integer>> cloudLikeEps = new HashMap<>();
+    /** 本次会话里刚删掉的喜欢剧 id：防止紧随删除发出的 Api.me 旧快照把它们重新插回列表 */
+    private final Set<Long> removedLikeIds = new LinkedHashSet<>();
 
     public MineLibrary(Context c) {
         super(c);
@@ -134,6 +139,7 @@ public class MineLibrary extends FrameLayout {
         LinearLayout.LayoutParams cnlp = Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
                 Ui.dp(c, 34));
         cnlp.leftMargin = Ui.dp(c, 6);
+
         chipRow.addView(cancelBtn, cnlp);
         chipRow.addView(clearAll, calp);
 
@@ -333,16 +339,19 @@ public class MineLibrary extends FrameLayout {
         }
         finish("还没有收藏，去详情页点 ★");
 
-        if (!Auth.loggedIn()) return;
+        if (!Auth.loggedIn() || !AppPrefs.cloudFav(getContext())) return;
         final int g = loadGen;
-        // 云端收藏（其他设备点的）：本地没有的补进来
+        final Set<Long> tombs = Store.get(getContext()).tombstoneIds();
+        // 云端收藏（开关开启时）：本地没有的补进来，但本地已取消过收藏的墓碑不复活
         Api.me(new Api.Cb<org.json.JSONObject>() {
             @Override
             public void ok(org.json.JSONObject data) {
                 if (g != loadGen) return;
                 Models.Me me = Models.me(data);
                 for (Long vid : me.favoriteVideoIds) {
-                    if (vid != null && vid > 0 && haveIds.add(vid)) addCloudFavItem(vid, g);
+                    if (vid != null && vid > 0 && !tombs.contains(vid) && haveIds.add(vid)) {
+                        addCloudFavItem(vid, g);
+                    }
                 }
                 if (!items.isEmpty()) empty.setVisibility(GONE);
             }
@@ -490,32 +499,35 @@ public class MineLibrary extends FrameLayout {
     }
 
     private void loadLikes() {
-        // 播放器点赞先写本地，这里先把本地那份铺出来：
-        // 没登录、没网、云端还没同步完，都不会再显示成「空」
+        // 播放器点赞先写本地，这里先把本地那份铺出来：没登录、没网也不会显示成「空」
         final int g = loadGen;
+        cloudLikeEps.clear();
         final Set<Long> seen = new LinkedHashSet<>(Store.get(getContext()).likedVideoIds());
+        seen.removeAll(removedLikeIds);
         for (Long vid : seen) addLikedItem(vid, g);
-        if (seen.isEmpty()) {
-            empty.setText(Auth.loggedIn() ? "还没有喜欢的剧集，播放页点「点赞」"
-                    : "登录后可以查看账号里的喜欢");
-            empty.setVisibility(VISIBLE);
-        }
-        adapter.notifyDataSetChanged();
+        finish("还没有喜欢的剧集，播放页点「点赞」");
 
-        if (!Auth.loggedIn()) {
-            return;
-        }
+        // 只有显式开启云端喜欢且已登录时才合并账号喜欢
+        if (!Auth.loggedIn() || !AppPrefs.cloudLike(getContext())) return;
         Api.me(new Api.Cb<org.json.JSONObject>() {
             @Override
             public void ok(org.json.JSONObject data) {
                 if (g != loadGen) return;
                 Models.Me me = Models.me(data);
-                for (Long vid : me.likeVideoIds) {
-                    if (vid != null && seen.add(vid)) addLikedItem(vid, g);
+                for (Map.Entry<Long, Set<Integer>> en : me.likeEpisodeMap.entrySet()) {
+                    if (en.getKey() != null && en.getKey() > 0) {
+                        cloudLikeEps.put(en.getKey(), new LinkedHashSet<>(en.getValue()));
+                    }
                 }
-                adapter.notifyDataSetChanged();
-                if (items.isEmpty()) finish("还没有喜欢的剧集，播放页点「点赞」");
-                else empty.setVisibility(GONE);
+                Set<Long> ids = new LinkedHashSet<>(me.likeVideoIds);
+                ids.addAll(me.likeEpisodeMap.keySet());
+                for (Long vid : ids) {
+                    if (vid != null && vid > 0 && !removedLikeIds.contains(vid)
+                            && seen.add(vid)) {
+                        addLikedItem(vid, g);
+                    }
+                }
+                finish("还没有喜欢的剧集，播放页点「点赞」");
             }
 
             @Override
@@ -538,9 +550,35 @@ public class MineLibrary extends FrameLayout {
         }
     }
 
-    /** 用详情补齐标题与封面（单条失败就跳过） */
+    private boolean hasLikeItem(long vid) {
+        for (Item it : items) {
+            if (it.kind == 30 && it.id == vid) return true;
+        }
+        return false;
+    }
+
+    private List<Integer> knownLikedEps(long vid) {
+        Set<Integer> set = new LinkedHashSet<>(Store.get(getContext()).likedEpisodesOf(vid));
+        Set<Integer> ce = cloudLikeEps.get(vid);
+        if (ce != null) set.addAll(ce);
+        List<Integer> list = new ArrayList<>(set);
+        java.util.Collections.sort(list);
+        return list;
+    }
+
+    private void fillLikeItemMeta(Item it, long vid, String epText) {
+        List<Integer> eps = knownLikedEps(vid);
+        it.ep = eps.isEmpty() ? 1 : eps.get(0);
+        if (eps.size() > 1) {
+            it.meta = "喜欢第 " + it.ep + " 集等 " + eps.size() + " 集  ·  " + epText;
+        } else {
+            it.meta = "喜欢第 " + it.ep + " 集  ·  " + epText;
+        }
+    }
+
+    /** 用详情补齐标题与封面（单条失败就跳过；按 vid 去重） */
     private void addLikedItem(final long vid, final int g) {
-        if (g != loadGen) return;
+        if (g != loadGen || vid <= 0 || hasLikeItem(vid) || removedLikeIds.contains(vid)) return;
         Models.Detail c = cachedDetail(vid);
         if (c != null) {
             Item it = new Item();
@@ -548,7 +586,7 @@ public class MineLibrary extends FrameLayout {
             it.id = vid;
             it.title = c.info.title;
             it.cover = c.info.cover;
-            it.meta = "已喜欢  ·  " + c.info.epText();
+            fillLikeItemMeta(it, vid, c.info.epText());
             items.add(it);
             adapter.notifyDataSetChanged();
             empty.setVisibility(GONE);
@@ -557,13 +595,13 @@ public class MineLibrary extends FrameLayout {
         Api.detail(vid, new Api.Cb<Models.Detail>() {
             @Override
             public void ok(Models.Detail d) {
-                if (g != loadGen) return;
+                if (g != loadGen || hasLikeItem(vid) || removedLikeIds.contains(vid)) return;
                 Item it = new Item();
                 it.kind = 30;
                 it.id = vid;
                 it.title = d.info.title;
                 it.cover = d.info.cover;
-                it.meta = "已喜欢  ·  " + d.info.epText();
+                fillLikeItemMeta(it, vid, d.info.epText());
                 it.hasNew = false;
                 items.add(it);
                 adapter.notifyDataSetChanged();
@@ -659,15 +697,7 @@ public class MineLibrary extends FrameLayout {
         switch (it.kind) {
             case 10:
                 store.removeFavorite(Store.T_VIDEO, it.id);
-                Api.collectVideo(it.id, false, new Api.Cb<org.json.JSONObject>() {
-                    @Override
-                    public void ok(org.json.JSONObject data) {
-                    }
-
-                    @Override
-                    public void err(String msg) {
-                    }
-                });
+                Sync.pushOneFav(getContext(), it.id, false);
                 break;
             case 11:
                 store.removeFavorite(Store.T_POST, it.id);
@@ -677,20 +707,15 @@ public class MineLibrary extends FrameLayout {
                 break;
             case 20:
                 store.deleteHistory(Store.T_VIDEO, it.id);
+                Sync.deleteHistoryIfEnabled(getContext(), it.id);
                 break;
             case 30:
-                if (Auth.loggedIn()) {
-                    Api.likeVideo(it.id, Math.max(1, it.ep), false,
-                            new Api.Cb<org.json.JSONObject>() {
-                                @Override
-                                public void ok(org.json.JSONObject data) {
-                                }
-
-                                @Override
-                                public void err(String msg) {
-                                }
-                            });
-                }
+                // 先删本地全部集记录；云端仅在开启云端喜欢且登录时按已知集号逐集取消
+                List<Integer> epsToUnlike = knownLikedEps(it.id);
+                removedLikeIds.add(it.id);
+                store.removeVideoLike(it.id);
+                cloudLikeEps.remove(it.id);
+                Sync.pushUnlikeVideo(getContext(), it.id, epsToUnlike);
                 break;
             case 40:
                 // 连文件一起删（不只是删记录），和上面的「选集 / 全部删除」保持一致
@@ -699,7 +724,7 @@ public class MineLibrary extends FrameLayout {
             default:
                 break;
         }
-        Sync.markDirty();
+        Sync.schedulePush(getContext());
     }
 
     private android.app.Activity hostActivity() {

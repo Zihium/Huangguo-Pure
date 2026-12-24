@@ -31,9 +31,42 @@ public final class Store extends SQLiteOpenHelper {
     public static final String LIKE_VCOMMENT = "vcomment";
     public static final String LIKE_PCOMMENT = "pcomment";
 
-    /** 视频点赞 kind：按「剧+集」隔离，与站点 itemKey(videoId, ep) 对齐 */
+    /** 视频点赞 kind：配合 ep 作为 likeKey(kind, ep) 的入参，落库键为 video:<vid>:<ep> */
     public static String videoLikeKind(long videoId) {
         return "video:" + videoId;
+    }
+
+    /** 规范的视频点赞主键：video:<vid>:<ep>（与站点 itemKey(videoId, ep) 对齐） */
+    public static String videoLikeKey(long videoId, int ep) {
+        return "video:" + videoId + ":" + Math.max(1, ep);
+    }
+
+    /** 从 likes.k 解析视频 id：兼容 video:117、video:117:3 与旧的 video:117:117，非法返回 null */
+    public static Long videoIdFromLikeKey(String k) {
+        if (k == null || !k.startsWith("video:")) return null;
+        String rest = k.substring(6);
+        int colon = rest.indexOf(':');
+        String head = colon >= 0 ? rest.substring(0, colon) : rest;
+        try {
+            long v = Long.parseLong(head.trim());
+            return v > 0 ? v : null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** 从 video:<vid>:<ep> 解析集号，缺省/非法回 1 */
+    public static int episodeFromVideoLikeKey(String k) {
+        if (k == null || !k.startsWith("video:")) return 1;
+        String rest = k.substring(6);
+        int colon = rest.indexOf(':');
+        if (colon < 0 || colon + 1 >= rest.length()) return 1;
+        try {
+            int e = Integer.parseInt(rest.substring(colon + 1).trim());
+            return e > 0 ? e : 1;
+        } catch (Exception ex) {
+            return 1;
+        }
     }
 
     public static class History {
@@ -96,7 +129,7 @@ public final class Store extends SQLiteOpenHelper {
     private final Context appCtx;
 
     private Store(Context c) {
-        super(c, "huangguo_local.db", null, 9);
+        super(c, "huangguo_local.db", null, 12);
         appCtx = c.getApplicationContext();
     }
 
@@ -248,6 +281,34 @@ public final class Store extends SQLiteOpenHelper {
         db.execSQL("CREATE TABLE IF NOT EXISTS cached_file ("
                 + "vid INTEGER, ep INTEGER, uri TEXT, size INTEGER DEFAULT 0,"
                 + " updated_at INTEGER, PRIMARY KEY(vid, ep))");
+          createV10Tables(db);
+        createV12Tables(db);
+    }
+
+    private static void createV12Tables(SQLiteDatabase db) {
+        try {
+            // v12：见过的剧名索引（含全拼/首字母），给本地拼音搜索用
+            db.execSQL("CREATE TABLE IF NOT EXISTS video_index ("
+                    + "vid INTEGER PRIMARY KEY, title TEXT, cover TEXT, score REAL,"
+                    + " ep_count INTEGER DEFAULT 0, tags TEXT DEFAULT '', finished INTEGER DEFAULT 0,"
+                    + " full TEXT DEFAULT '', initials TEXT DEFAULT '', updated_at INTEGER)");
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static void createV10Tables(SQLiteDatabase db) {
+        try {
+            db.execSQL("CREATE TABLE IF NOT EXISTS fav_tomb ("
+                    + "vid INTEGER PRIMARY KEY, deleted_at INTEGER)");
+            db.execSQL("CREATE TABLE IF NOT EXISTS search_history ("
+                    + "word TEXT PRIMARY KEY, updated_at INTEGER)");
+            db.execSQL("CREATE TABLE IF NOT EXISTS follow_state ("
+                    + "vid INTEGER PRIMARY KEY, notified_ep INTEGER DEFAULT 0,"
+                    + " notified_fin INTEGER DEFAULT 0, updated_at INTEGER)");
+            db.execSQL("CREATE TABLE IF NOT EXISTS tag_weight ("
+                    + "tag TEXT PRIMARY KEY, weight REAL DEFAULT 0, updated_at INTEGER)");
+        } catch (Exception ignored) {
+        }
     }
 
     @Override
@@ -329,6 +390,71 @@ public final class Store extends SQLiteOpenHelper {
             } catch (Exception ignored) {
             }
         }
+        if (oldVersion < 10) {
+            createV10Tables(db);
+        }
+        // v11：修复 v1.3.x 把 videoId 当集号重复拼接产生的 "video:117:117" 脏键，
+        // 并收编 v1.2.0 时期的 "videolike:<vid>:<ep>" 键，统一成 video:<vid>:<ep>
+        if (oldVersion < 11) {
+            migrateLegacyVideoLikes(db);
+        }
+        if (oldVersion < 12) {
+            createV12Tables(db);
+        }
+    }
+
+    private static void migrateLegacyVideoLikes(SQLiteDatabase db) {
+        List<String> keys = new ArrayList<>();
+        try (Cursor c = db.rawQuery(
+                "SELECT k FROM likes WHERE k LIKE 'video:%' OR k LIKE 'videolike:%'", null)) {
+            while (c.moveToNext()) keys.add(c.getString(0));
+        } catch (Exception ignored) {
+            return;
+        }
+        for (String k : keys) {
+            if (k == null) continue;
+            String target = null;
+            long ts = System.currentTimeMillis();
+            if (k.startsWith("videolike:")) {
+                String rest = k.substring(10);
+                int colon = rest.indexOf(':');
+                try {
+                    long vid = Long.parseLong(colon >= 0 ? rest.substring(0, colon) : rest);
+                    int ep = colon >= 0 ? Integer.parseInt(rest.substring(colon + 1)) : 1;
+                    if (vid > 0) target = videoLikeKey(vid, ep);
+                } catch (Exception ignored) {
+                }
+            } else {
+                Long vid = videoIdFromLikeKey(k);
+                if (vid != null) {
+                    String rest = k.substring(6);
+                    String expectedBugSuffix = ":" + vid;
+                    // v1.3.x 唯一写入形式就是 video:<vid>:<vid>，这里只迁移这一确定形态
+                    if (rest.endsWith(expectedBugSuffix)
+                            && rest.indexOf(':') == rest.lastIndexOf(':')) {
+                        target = videoLikeKey(vid, 1);
+                    } else if (rest.indexOf(':') < 0) {
+                        target = videoLikeKey(vid, 1);
+                    } else {
+                        target = videoLikeKey(vid, episodeFromVideoLikeKey(k));
+                    }
+                }
+            }
+            if (target == null || target.equals(k)) continue;
+            try (Cursor uc = db.rawQuery("SELECT updated_at FROM likes WHERE k=?",
+                    new String[]{k})) {
+                if (uc.moveToFirst()) ts = Math.max(1L, uc.getLong(0));
+            } catch (Exception ignored) {
+            }
+            try {
+                ContentValues cv = new ContentValues();
+                cv.put("k", target);
+                cv.put("updated_at", ts);
+                db.insertWithOnConflict("likes", null, cv, SQLiteDatabase.CONFLICT_IGNORE);
+                db.delete("likes", "k=?", new String[]{k});
+            } catch (Exception ignored) {
+            }
+        }
     }
 
     /** 存一份详情 JSON 快照：断网也能打开已缓存的剧集 */
@@ -376,28 +502,79 @@ public final class Store extends SQLiteOpenHelper {
         return true;
     }
 
-    /** 本地已点赞的视频 id（新的在前）：没登录 / 没网时「我的喜欢」也能看到 */
+    /** 本地已点赞的视频 id（按最近点赞时间倒序去重）：没登录 / 没网时「我的喜欢」也能看到 */
     public List<Long> likedVideoIds() {
-        List<Long> out = new ArrayList<>();
+        Set<Long> out = new LinkedHashSet<>();
         try (Cursor c = getReadableDatabase().rawQuery(
-                "SELECT k FROM likes WHERE k LIKE 'video:%' ORDER BY updated_at DESC", null)) {
+                "SELECT k FROM likes WHERE k LIKE 'video:%' ORDER BY updated_at DESC, rowid DESC", null)) {
             while (c.moveToNext()) {
-                String k = c.getString(0);
-                try {
-                    out.add(Long.parseLong(k.substring("video:".length())));
-                } catch (Exception ignored) {
-                }
+                Long vid = videoIdFromLikeKey(c.getString(0));
+                if (vid != null) out.add(vid);
             }
         } catch (Exception ignored) {
         }
-        return out;
+        return new ArrayList<>(out);
     }
 
     public boolean isLiked(String kind, long id) {
+        return isKeyLiked(likeKey(kind, id));
+    }
+
+    private boolean isKeyLiked(String key) {
         try (Cursor c = getReadableDatabase().rawQuery(
-                "SELECT 1 FROM likes WHERE k=?",
-                new String[]{likeKey(kind, id)})) {
+                "SELECT 1 FROM likes WHERE k=?", new String[]{key})) {
             return c.moveToFirst();
+        }
+    }
+
+    /** 指定「剧+集」是否已在本地喜欢 */
+    public boolean isVideoLiked(long videoId, int ep) {
+        if (videoId <= 0) return false;
+        return isKeyLiked(videoLikeKey(videoId, ep));
+    }
+
+    /** 显式设置某剧某集的本地喜欢状态（不用 toggle，避免并发/切集后状态翻错） */
+    public void setVideoLiked(long videoId, int ep, boolean on) {
+        if (videoId <= 0) return;
+        String key = videoLikeKey(videoId, ep);
+        try {
+            SQLiteDatabase db = getWritableDatabase();
+            if (!on) {
+                db.delete("likes", "k=?", new String[]{key});
+                return;
+            }
+            ContentValues cv = new ContentValues();
+            cv.put("k", key);
+            cv.put("updated_at", System.currentTimeMillis());
+            db.insertWithOnConflict("likes", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** 本地喜欢过某剧的所有集号（升序） */
+    public List<Integer> likedEpisodesOf(long videoId) {
+        Set<Integer> set = new java.util.TreeSet<>();
+        if (videoId > 0) {
+            try (Cursor c = getReadableDatabase().rawQuery(
+                    "SELECT k FROM likes WHERE k LIKE ?",
+                    new String[]{"video:" + videoId + ":%"})) {
+                while (c.moveToNext()) {
+                    set.add(episodeFromVideoLikeKey(c.getString(0)));
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return new ArrayList<>(set);
+    }
+
+    /** 删除某剧在本地的全部喜欢记录（所有集），返回删除条数 */
+    public int removeVideoLike(long videoId) {
+        if (videoId <= 0) return 0;
+        try {
+            return getWritableDatabase().delete("likes", "k LIKE ? OR k=?",
+                    new String[]{"video:" + videoId + ":%", "video:" + videoId});
+        } catch (Exception e) {
+            return 0;
         }
     }
 
@@ -416,8 +593,10 @@ public final class Store extends SQLiteOpenHelper {
         long k = key(T_VIDEO, v.id);
         if (isFavorite(T_VIDEO, v.id)) {
             db.delete("fav", "id=?", new String[]{String.valueOf(k)});
+            markFavTomb(v.id);
             return false;
         }
+        clearFavTomb(v.id);
         ContentValues cv = new ContentValues();
         cv.put("id", k);
         cv.put("title", v.title);
@@ -511,6 +690,205 @@ public final class Store extends SQLiteOpenHelper {
     public void removeFavorite(int type, long id) {
         getWritableDatabase().delete("fav", "id=?",
                 new String[]{String.valueOf(key(type, id))});
+        if (type == T_VIDEO) markFavTomb(id);
+    }
+
+    /** 收藏删除墓碑：云同步开启时用来向服务端推「取消收藏」，避免拉回云端旧收藏复活 */
+    public void markFavTomb(long vid) {
+        if (vid <= 0) return;
+        try {
+            ContentValues cv = new ContentValues();
+            cv.put("vid", vid);
+            cv.put("deleted_at", System.currentTimeMillis());
+            getWritableDatabase().insertWithOnConflict("fav_tomb", null, cv,
+                    SQLiteDatabase.CONFLICT_REPLACE);
+        } catch (Exception ignored) {
+        }
+    }
+
+    public void clearFavTomb(long vid) {
+        try {
+            getWritableDatabase().delete("fav_tomb", "vid=?",
+                    new String[]{String.valueOf(vid)});
+        } catch (Exception ignored) {
+        }
+    }
+
+    public Set<Long> tombstoneIds() {
+        Set<Long> out = new LinkedHashSet<>();
+        try (Cursor c = getReadableDatabase().rawQuery("SELECT vid FROM fav_tomb", null)) {
+            while (c.moveToNext()) out.add(c.getLong(0));
+        } catch (Exception ignored) {
+        }
+        return out;
+    }
+
+    /** 合并远端收藏到本地（不做 toggle，幂等；清掉墓碑） */
+    public void addFavoriteLocal(Models.Video v, int seenEp) {
+        if (v == null || v.id <= 0) return;
+        clearFavTomb(v.id);
+        ContentValues cv = new ContentValues();
+        cv.put("id", key(T_VIDEO, v.id));
+        cv.put("title", v.title == null ? "" : v.title);
+        cv.put("cover", v.cover == null ? "" : v.cover);
+        cv.put("score", v.score);
+        cv.put("ep_count", v.epCount);
+        cv.put("finished", v.finished ? 1 : 0);
+        cv.put("type", T_VIDEO);
+        cv.put("slug", "");
+        cv.put("seen_ep", seenEp > 0 ? seenEp : v.seenEp);
+        cv.put("updated_at", System.currentTimeMillis());
+        try {
+            getWritableDatabase().insertWithOnConflict("fav", null, cv,
+                    SQLiteDatabase.CONFLICT_REPLACE);
+        } catch (Exception ignored) {
+        }
+    }
+
+    // ---------------------------------------------------------------- 搜索历史
+
+    public void addSearchHistory(String word) {
+        if (word == null) return;
+        word = word.trim();
+        if (word.isEmpty()) return;
+        ContentValues cv = new ContentValues();
+        cv.put("word", word);
+        cv.put("updated_at", System.currentTimeMillis());
+        try {
+            getWritableDatabase().insertWithOnConflict("search_history", null, cv,
+                    SQLiteDatabase.CONFLICT_REPLACE);
+        } catch (Exception ignored) {
+        }
+    }
+
+    public List<String> searchHistory(int limit) {
+        List<String> out = new ArrayList<>();
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT word FROM search_history ORDER BY updated_at DESC LIMIT ?",
+                new String[]{String.valueOf(Math.max(1, limit))})) {
+            while (c.moveToNext()) out.add(c.getString(0));
+        } catch (Exception ignored) {
+        }
+        return out;
+    }
+
+    public void deleteSearchHistory(String word) {
+        try {
+            getWritableDatabase().delete("search_history", "word=?", new String[]{word});
+        } catch (Exception ignored) {
+        }
+    }
+
+    public void clearSearchHistory() {
+        try {
+            getWritableDatabase().delete("search_history", null, null);
+        } catch (Exception ignored) {
+        }
+    }
+
+    // ---------------------------------------------------------------- 追更通知状态
+
+    /** 返回 {notified_ep, notified_fin}，无记录返回 null */
+    public long[] followNotified(long vid) {
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT notified_ep, notified_fin FROM follow_state WHERE vid=?",
+                new String[]{String.valueOf(vid)})) {
+            if (c.moveToFirst()) return new long[]{c.getLong(0), c.getLong(1)};
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    public void setFollowNotified(long vid, long notifiedEp, boolean notifiedFin) {
+        try {
+            ContentValues cv = new ContentValues();
+            cv.put("vid", vid);
+            cv.put("notified_ep", notifiedEp);
+            cv.put("notified_fin", notifiedFin ? 1 : 0);
+            cv.put("updated_at", System.currentTimeMillis());
+            getWritableDatabase().insertWithOnConflict("follow_state", null, cv,
+                    SQLiteDatabase.CONFLICT_REPLACE);
+        } catch (Exception ignored) {
+        }
+    }
+
+    // ---------------------------------------------------------------- 口味标签权重
+
+    public void addTagWeight(String tag, float delta) {
+        if (tag == null || tag.isEmpty() || Math.abs(delta) < 0.001f) return;
+        SQLiteDatabase db = getWritableDatabase();
+        float cur = 0f;
+        boolean found = false;
+        try (Cursor c = db.rawQuery("SELECT weight FROM tag_weight WHERE tag=?",
+                new String[]{tag})) {
+            if (c.moveToFirst()) {
+                cur = c.getFloat(0);
+                found = true;
+            }
+        } catch (Exception ignored) {
+        }
+        ContentValues cv = new ContentValues();
+        cv.put("tag", tag);
+        cv.put("weight", Math.max(-20f, Math.min(500f, cur + delta)));
+        cv.put("updated_at", System.currentTimeMillis());
+        try {
+            db.insertWithOnConflict("tag_weight", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** 按权重从高到低返回标签名 */
+    public List<String> topTags(int limit) {
+        List<String> out = new ArrayList<>();
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT tag FROM tag_weight WHERE weight>0 ORDER BY weight DESC LIMIT ?",
+                new String[]{String.valueOf(Math.max(1, limit * 3))})) {
+            while (c.moveToNext()) {
+                String t = c.getString(0);
+                if (t != null && t.length() >= 2 && !out.contains(t)) out.add(t);
+                if (out.size() >= limit) break;
+            }
+        } catch (Exception ignored) {
+        }
+        return out;
+    }
+
+    public java.util.Map<Long, Integer> ratingsMap() {
+        java.util.Map<Long, Integer> out = new java.util.LinkedHashMap<>();
+        try (Cursor c = getReadableDatabase().rawQuery("SELECT vid, stars FROM rating", null)) {
+            while (c.moveToNext()) out.put(c.getLong(0), c.getInt(1));
+        } catch (Exception ignored) {
+        }
+        return out;
+    }
+
+    public Set<Long> historyIds() {
+        Set<Long> out = new LinkedHashSet<>();
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT id FROM history WHERE type=0", null)) {
+            while (c.moveToNext()) out.add(c.getLong(0));
+        } catch (Exception ignored) {
+        }
+        return out;
+    }
+
+    /** 云端找回历史合并：只补没有或比本地更靠后的记录，绝不把本地进度往回倒 */
+    public boolean mergeHistoryItem(long videoId, String title, String cover, int ep,
+                                    long positionMs, long durationMs, int epCount) {
+        if (videoId <= 0) return false;
+        History local = historyOf(videoId);
+        if (local != null && !(ep > local.ep
+                || (ep == local.ep && positionMs > local.positionMs + 2000L))) {
+            return false;
+        }
+        if (title == null || title.isEmpty()) title = local != null ? local.title : "";
+        if (cover == null || cover.isEmpty()) cover = local != null ? local.cover : "";
+        if (epCount <= 0) epCount = local != null ? local.epCount : 0;
+        if (positionMs <= 0 && local != null && ep == local.ep) positionMs = local.positionMs;
+        if (durationMs <= 0 && local != null) durationMs = local.durationMs;
+        recordHistory(videoId, title, cover, Math.max(1, ep),
+                Math.max(0L, positionMs), durationMs, epCount);
+        return true;
     }
 
     // ---------------------------------------------------------------- 评分
@@ -873,5 +1251,128 @@ public final class Store extends SQLiteOpenHelper {
 
     public void clearHistory() {
         getWritableDatabase().delete("history", null, null);
+    }
+
+    // ---------------------------------------------------------------- 本地拼音索引
+
+    private static final java.util.concurrent.ExecutorService INDEX_POOL =
+            java.util.concurrent.Executors.newSingleThreadExecutor();
+
+    /** 把见过的剧名写进本地拼音索引（后台单线程，不卡列表滚动）；同一部剧更新封面/评分 */
+    public void rememberVideos(List<Models.Video> list) {
+        if (list == null || list.isEmpty()) return;
+        final List<Models.Video> copy = new ArrayList<>(list);
+        try {
+            INDEX_POOL.execute(() -> rememberVideosBlocking(copy));
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void rememberVideosBlocking(List<Models.Video> list) {
+        if (list == null || list.isEmpty()) return;
+        boolean py = Pinyin.available();
+        try {
+            SQLiteDatabase db = getWritableDatabase();
+            long now = System.currentTimeMillis();
+            db.beginTransaction();
+            try {
+                for (Models.Video v : list) {
+                    if (v == null || v.id <= 0 || v.title == null || v.title.isEmpty()) continue;
+                    ContentValues cv = new ContentValues();
+                    cv.put("vid", v.id);
+                    cv.put("title", v.title);
+                    cv.put("cover", v.cover == null ? "" : v.cover);
+                    cv.put("score", v.score);
+                    cv.put("ep_count", v.epCount);
+                    cv.put("tags", v.tags == null ? "" : v.tags);
+                    cv.put("finished", v.finished ? 1 : 0);
+                    cv.put("full", py ? Pinyin.full(v.title) : "");
+                    cv.put("initials", py ? Pinyin.initials(v.title) : "");
+                    cv.put("updated_at", now);
+                    db.insertWithOnConflict("video_index", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+                }
+                db.setTransactionSuccessful();
+            } finally {
+                db.endTransaction();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    /**
+     * 拼音本地检索：先查「见过的剧名索引」，再合并收藏 / 观看历史 / 离线缓存里
+     * 还没进索引的老数据；只接受纯字母数字的查询，中文查询仍走服务端。
+     */
+    public List<Models.Video> searchLocalByPinyin(String query) {
+        List<Models.Video> out = new ArrayList<>();
+        if (query == null || query.trim().isEmpty()) return out;
+        String q = query.trim();
+        if (!Pinyin.isLatinQuery(q)) return out;
+        Set<Long> ids = new LinkedHashSet<>();
+
+        if (Pinyin.available()) {
+            try (Cursor c = getReadableDatabase().rawQuery(
+                    "SELECT vid,title,cover,score,ep_count,tags,finished,full,initials"
+                            + " FROM video_index ORDER BY updated_at DESC LIMIT 500", null)) {
+                while (c.moveToNext() && out.size() < 30) {
+                    String title = c.getString(1);
+                    if (title == null || title.isEmpty()) continue;
+                    String full = c.getString(7) == null ? "" : c.getString(7);
+                    String ini = c.getString(8) == null ? "" : c.getString(8);
+                    if (!Pinyin.matchesForms(title.toLowerCase(java.util.Locale.US), full, ini, q)) continue;
+                    Models.Video v = new Models.Video();
+                    v.id = c.getLong(0);
+                    v.title = title;
+                    v.cover = c.getString(2) == null ? "" : c.getString(2);
+                    v.score = c.getDouble(3);
+                    v.epCount = c.getInt(4);
+                    v.tags = c.getString(5) == null ? "" : c.getString(5);
+                    v.finished = c.getInt(6) != 0;
+                    if (v.id > 0 && ids.add(v.id)) out.add(v);
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        try {
+            for (Object o : favorites()) {
+                if (out.size() >= 30) break;
+                if (!(o instanceof Models.Video)) continue;
+                Models.Video v = (Models.Video) o;
+                if (v.id > 0 && !ids.contains(v.id) && Pinyin.matchesTitle(v.title, q)
+                        && ids.add(v.id)) {
+                    out.add(v);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            for (History h : history()) {
+                if (out.size() >= 30) break;
+                if (h == null || h.type != T_VIDEO || h.id <= 0 || ids.contains(h.id)) continue;
+                if (!Pinyin.matchesTitle(h.title, q) || !ids.add(h.id)) continue;
+                Models.Video v = new Models.Video();
+                v.id = h.id;
+                v.title = h.title == null ? "" : h.title;
+                v.cover = h.cover == null ? "" : h.cover;
+                v.epCount = h.epCount;
+                out.add(v);
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            for (Cached k : cachedList()) {
+                if (out.size() >= 30) break;
+                if (k == null || k.id <= 0 || ids.contains(k.id)) continue;
+                if (!Pinyin.matchesTitle(k.title, q) || !ids.add(k.id)) continue;
+                Models.Video v = new Models.Video();
+                v.id = k.id;
+                v.title = k.title == null ? "" : k.title;
+                v.cover = k.cover == null ? "" : k.cover;
+                v.epCount = k.epCount;
+                out.add(v);
+            }
+        } catch (Exception ignored) {
+        }
+        return out;
     }
 }

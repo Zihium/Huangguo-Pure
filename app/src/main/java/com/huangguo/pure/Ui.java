@@ -122,6 +122,19 @@ public final class Ui {
      * 给列表 / 表单容器挂一个「最大可读宽度」：宽屏时自动把多余宽度变成左右留白，
      * 折回外屏时留白自动归零。以首次设置的内边距为基准，不破坏原有 padding。
      */
+    /** 大屏页面内容最大宽度（dp）：首页 / 排行 / 设置 / 我的 / 详情 / 关于等统一 */
+    public static final int W_PAGE = 640;
+    /** 大屏底部弹层（选集 / 评论 / 更多）最大宽度（dp） */
+    public static final int W_SHEET = 520;
+    /** 大屏居中弹窗宽度（dp） */
+    public static final int W_DIALOG = 420;
+    /** 手机上居中弹窗基础宽度（dp） */
+    public static final int W_DIALOG_MIN = 320;
+    /** 大屏侧边面板 / Dock 最大宽度（dp） */
+    public static final int W_PANEL = 460;
+    /** 大屏顶部提示条 / 横幅宽度（dp） */
+    public static final int W_BANNER = 560;
+
     public static void applyReadableWidth(final View v, final int maxDp) {
         final int baseL = v.getPaddingLeft();
         final int baseR = v.getPaddingRight();
@@ -228,6 +241,10 @@ public final class Ui {
 
     public static LinearLayout.LayoutParams lp(int w, int h) {
         return new LinearLayout.LayoutParams(w, h);
+    }
+
+    public static LinearLayout.LayoutParams lp(int w, int h, float weight) {
+        return new LinearLayout.LayoutParams(w, h, weight);
     }
 
     /** 字节数格式化：B / KB / MB / GB */

@@ -271,13 +271,19 @@ public final class Dlna {
     // ---------------------------------------------------------------- 播放控制
 
     public static boolean setUri(Device dev, String url, String title) {
+        return setUri(dev, url, title, "application/vnd.apple.mpegurl");
+    }
+
+    public static boolean setUri(Device dev, String url, String title, String mime) {
+        String proto = (mime == null || mime.isEmpty())
+                ? "application/vnd.apple.mpegurl" : mime;
         String meta = "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\""
                 + " xmlns:dc=\"http://purl.org/dc/elements/1.1/\""
                 + " xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\">"
                 + "<item id=\"0\" parentID=\"-1\" restricted=\"1\">"
                 + "<dc:title>" + escape(title) + "</dc:title>"
                 + "<upnp:class>object.item.videoItem</upnp:class>"
-                + "<res protocolInfo=\"http-get:*:application/vnd.apple.mpegurl:*\">"
+                + "<res protocolInfo=\"http-get:*:" + proto + ":*\">"
                 + escape(url) + "</res></item></DIDL-Lite>";
         return soap(dev.controlUrl, "SetAVTransportURI",
                 "<InstanceID>0</InstanceID><CurrentURI>" + escape(url)

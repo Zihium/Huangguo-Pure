@@ -169,7 +169,7 @@ public class DetailActivity extends AppCompatActivity {
         bottomBar.setPadding(Ui.dp(this, 14), Ui.dp(this, 10), Ui.dp(this, 14), Ui.dp(this, 16));
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                 wideLayout ? Math.min(getResources().getDisplayMetrics().widthPixels
-                        - Ui.dp(this, 32), Ui.dp(this, 640))
+                        - Ui.dp(this, 32), Ui.dp(this, Ui.W_PAGE))
                         : ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
@@ -187,31 +187,13 @@ public class DetailActivity extends AppCompatActivity {
                 Ui.dp(this, 22), Ui.dp(this, 22), Gravity.CENTER));
         favWrap.setOnClickListener(v -> {
             if (detail == null) return;
-            if (!Auth.loggedIn()) {
-                AuthDialog.show(this, false, () -> {
-                });
-                return;
-            }
+            // 收藏默认写本地；只有开启「云端收藏同步」且已登录才推送云端
             final boolean target = !favorite;
             favorite = Store.get(this).toggleFavorite(detail.info);
             syncFav();
-            // 云端收藏：POST / DELETE /api/videos/{id}/collect?token=
-            Api.collectVideo(videoId, target, new Api.Cb<org.json.JSONObject>() {
-                @Override
-                public void ok(org.json.JSONObject data) {
-                    boolean collected = data.optBoolean("collected", target);
-                    if (collected != target) {
-                        favorite = collected;
-                        syncFav();
-                    }
-                }
-
-                @Override
-                public void err(String msg) {
-                    android.widget.Toast.makeText(DetailActivity.this,
-                            "云端收藏失败：" + msg, android.widget.Toast.LENGTH_SHORT).show();
-                }
-            });
+            Taste.noteVideo(this, videoId, detail.info.tags, target ? 4f : 0f);
+            Sync.pushOneFav(this, videoId, target);
+            Sync.schedulePush(this);
         });
         bar.addView(favWrap, Ui.lp(Ui.dp(this, 50), Ui.dp(this, 50)));
 
@@ -397,6 +379,7 @@ public class DetailActivity extends AppCompatActivity {
         // 进过详情页就算看过：立刻落本地观看历史（不覆盖已有集数与进度）
         Store.get(this).touchHistory(v.id, v.title, v.cover,
                 v.epCount > 0 ? v.epCount : detail.episodes.size());
+        Taste.noteTags(this, v.tags, 0.6f);
 
         // 折叠屏展开 / 大屏双栏：左栏封面 + 评分 + 简介，右栏选集 + 评论
         LinearLayout leftPane = content;

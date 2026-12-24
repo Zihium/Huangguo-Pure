@@ -241,8 +241,10 @@ public class MainActivity extends AppCompatActivity {
         Update.checkDaily(this);
         // 每天做一次缓存体检：缓存目录只增不减的话，用久了会悄悄吃满几百兆
         dailyCacheUpkeep();
-        // 已登录且本地数据有变动：顺手把收藏/历史推给账号（未登录直接返回）
+        // 仅当「云端收藏同步」开关开启且已登录才推（内部已判断开关）
         Sync.pushIfDirty(this);
+        FollowNotifier.ensureChannel(this);
+        handleExternalIntent(getIntent());
 
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override
@@ -336,7 +338,7 @@ public class MainActivity extends AppCompatActivity {
         FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) dockView.getLayoutParams();
         int margin = Ui.dp(this, 18);
         int avail = Math.max(0, navW - margin * 2);
-        int target = Ui.isWide(this) ? Math.min(avail, Ui.dp(this, 460)) : avail;
+        int target = Ui.isWide(this) ? Math.min(avail, Ui.dp(this, Ui.W_PANEL)) : avail;
         if (target <= 0) target = ViewGroup.LayoutParams.MATCH_PARENT;
         boolean narrow = !Ui.isWide(this);
         if (lp.width != target || lp.leftMargin != (narrow ? margin : 0)
@@ -623,6 +625,9 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
         kickPulse(900L);
+        handleExternalIntent(getIntent());
+        FollowNotifier.maybeCheckDaily(this);
+        root.postDelayed(this::checkClipboardLink, 700L);
         // 网络换了（Wi-Fi ↔ 流量）线路名次会变：半小时回一次前台就重测一遍
         long now = SystemClock.elapsedRealtime();
         if (now - lastPickAt > 30L * 60_000L) {
@@ -633,5 +638,110 @@ public class MainActivity extends AppCompatActivity {
         if (idx >= 0 && idx < pages.length && pages[idx] instanceof MinePage) {
             ((MinePage) pages[idx]).refresh();
         }
+    }
+
+    @Override
+    protected void onNewIntent(android.content.Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleExternalIntent(intent);
+    }
+
+    /** 处理浏览器 / 微信等外部 ACTION_VIEW（/video/{id}）与 ACTION_SEND（分享文本）直达详情 */
+    private void handleExternalIntent(android.content.Intent it) {
+        if (it == null || it.getBooleanExtra("hg_ext_done", false)) return;
+        String action = it.getAction();
+        String text = null;
+        if (android.content.Intent.ACTION_VIEW.equals(action)) {
+            text = it.getDataString();
+        } else if (android.content.Intent.ACTION_SEND.equals(action)) {
+            CharSequence cs = it.getCharSequenceExtra(android.content.Intent.EXTRA_TEXT);
+            if (cs != null) text = cs.toString();
+        }
+        long vid = LinkOpen.extractVideoId(text);
+        if (vid > 0) {
+            it.putExtra("hg_ext_done", true);
+            hideClipBanner();
+            DetailActivity.open(this, vid);
+        }
+    }
+
+    // ---------------------------------------------------------------- 剪贴板链接直达提示
+
+    private LinearLayout clipBanner;
+    private String clipTextNow = "";
+
+    private void checkClipboardLink() {
+        try {
+            if (isFinishing() || isDestroyed()) return;
+            android.content.ClipboardManager cm =
+                    (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (cm == null || !cm.hasPrimaryClip()) return;
+            android.content.ClipData cd = cm.getPrimaryClip();
+            if (cd == null || cd.getItemCount() == 0) return;
+            CharSequence cs = cd.getItemAt(0).getText();
+            if (cs == null) return;
+            String txt = cs.toString().trim();
+            long vid = LinkOpen.extractVideoId(txt);
+            String dismissed = AppPrefs.sp(this).getString("last_clip_dismiss", "");
+            if (vid <= 0 || txt.equals(dismissed)) {
+                if (clipBanner != null && !txt.equals(clipTextNow)) hideClipBanner();
+                return;
+            }
+            clipTextNow = txt;
+            showClipBanner(vid, txt);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void showClipBanner(long vid, String txt) {
+        if (clipBanner != null && clipBanner.getParent() != null) return;
+        if (root == null) return;
+        clipBanner = Ui.row(this);
+        clipBanner.setGravity(Gravity.CENTER_VERTICAL);
+        clipBanner.setBackground(Ui.round(Ui.darkGlass ? 0xF224262E : 0xF2FFFFFF,
+                Ui.dp(this, 22)));
+        clipBanner.setPadding(Ui.dp(this, 16), Ui.dp(this, 10), Ui.dp(this, 10), Ui.dp(this, 10));
+        clipBanner.setElevation(Ui.dp(this, 10));
+
+        TextView tip = Ui.bold(this, "发现剧集链接，点此直达详情", 12.5f, Ui.C_TEXT);
+        tip.setSingleLine(true);
+        LinearLayout.LayoutParams tlp = Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tlp.weight = 1f;
+        clipBanner.addView(tip, tlp);
+
+        TextView open = Ui.bold(this, "打开", 12f, Ui.onAmber());
+        open.setGravity(Gravity.CENTER);
+        open.setBackground(Ui.round(Ui.C_AMBER, Ui.dp(this, 14)));
+        clipBanner.addView(open, Ui.lp(Ui.dp(this, 56), Ui.dp(this, 30)));
+        open.setOnClickListener(v -> {
+            hideClipBanner();
+            DetailActivity.open(this, vid);
+        });
+
+        TextView close = Ui.text(this, "  ×", 17f, Ui.C_SUB);
+        close.setPadding(Ui.dp(this, 12), 0, Ui.dp(this, 4), 0);
+        clipBanner.addView(close);
+        close.setOnClickListener(v -> {
+            AppPrefs.sp(this).edit().putString("last_clip_dismiss", clipTextNow).apply();
+            hideClipBanner();
+        });
+
+        int width = Math.min(root.getWidth() - Ui.dp(this, 32),
+                Ui.dp(this, Ui.W_SHEET));
+        if (width <= 0) width = ViewGroup.LayoutParams.MATCH_PARENT;
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                width, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        lp.bottomMargin = Math.max(Ui.dp(this, 96),
+                (navWrap != null ? navWrap.getHeight() : 0) + Ui.dp(this, 12));
+        root.addView(clipBanner, lp);
+    }
+
+    private void hideClipBanner() {
+        if (clipBanner != null && clipBanner.getParent() instanceof ViewGroup) {
+            ((ViewGroup) clipBanner.getParent()).removeView(clipBanner);
+        }
+        clipBanner = null;
     }
 }
