@@ -176,12 +176,20 @@ public class FeedAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
         lp.setMargins(Ui.dp(c, 5), Ui.dp(c, 5), Ui.dp(c, 5), Ui.dp(c, 5));
         card.setLayoutParams(lp);
         final VideoHolder vh = new VideoHolder(card);
-        // 监听器只建一次，复用 holder 时不再每次 bind 新建 lambda
+        // 监听器只建一次，复用 holder 时不再每次 bind 新建 lambda。
+        // 同 span 的所有 PagedGrid 共用一个 RecycledViewPool，holder 可能在别的页面（别的
+        // FeedAdapter）里被绑定，所以点击时必须从 vh.getBindingAdapter() 取「当前绑定」
+        // 的这个 adapter 的 rows / open；直接用创建 holder 时闭包里的 this / rows / open，
+        // 会拿旧页面的行列表按下标去查（首页前几行是 banner / 标题，没有 video），
+        // 表现就是搜索结果点卡片没反应或跳错剧。
         card.setOnClickListener(v -> {
+            RecyclerView.Adapter<?> bound = vh.getBindingAdapter();
+            if (!(bound instanceof FeedAdapter)) return;
+            FeedAdapter owner = (FeedAdapter) bound;
             int pos = vh.getBindingAdapterPosition();
-            if (pos == RecyclerView.NO_POSITION || pos < 0 || pos >= rows.size()) return;
-            Row r = rows.get(pos);
-            if (r != null && r.video != null) open.onOpen(r.video);
+            if (pos == RecyclerView.NO_POSITION || pos < 0 || pos >= owner.rows.size()) return;
+            Row r = owner.rows.get(pos);
+            if (r != null && r.video != null && owner.open != null) owner.open.onOpen(r.video);
         });
         return vh;
     }
